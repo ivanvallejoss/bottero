@@ -54,6 +54,7 @@ type sender interface {
 	MarkRead(ctx context.Context, ids []types.MessageID, timestamp time.Time, chat, sender types.JID, receiptTypeExtra ...types.ReceiptType) error
 	BuildReaction(chat, sender types.JID, id types.MessageID, reaction string) *waE2E.Message
 	SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error
+	SendPresence(ctx context.Context, state types.Presence) error
 }
 
 var _ sender = (*whatsmeow.Client)(nil)
@@ -249,12 +250,22 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 		return w.finish(db, job, "failed", base, how, []any{"err", err})
 	}
 
-	typing := false
+	var signs shown
 	if fresh {
-		typing = w.showSignals(ctx, saved, chat, types.MessageID(job.MessageID), base)
+		signs = w.showSignals(ctx, saved, chat, types.MessageID(job.MessageID), base)
 		if built.Delay > 0 && ctx.Err() == nil {
 			w.wait(ctx, built.Delay)
 		}
+	}
+	if signs.online {
+		// Offline again once the outcome is recorded, whatever it is. The
+		// send_deferred path turns this off: without a connection there is
+		// nothing to send it on.
+		defer func() {
+			if signs.online {
+				w.goOffline(ctx, base)
+			}
+		}()
 	}
 
 	sendCtx, cancel := context.WithTimeout(db, sendTimeout)
@@ -277,9 +288,10 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 	class := classify(err)
 	if class == notConnected {
 		w.log.Warn("decision", concat([]any{"outcome", "send_deferred"}, base, []any{"reply_id", job.ReplyID, "err", err})...)
+		signs.online = false
 		return noConnection
 	}
-	if typing {
+	if signs.typing {
 		w.clearTyping(ctx, chat, base)
 	}
 	if class == permanent {

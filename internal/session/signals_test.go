@@ -32,16 +32,16 @@ func wantKinds(t *testing.T, f *fakeSender, want ...string) {
 	}
 }
 
-// In a private chat the bot marks the message read, reacts to it and shows
-// "typing", in that order, and then replies. The receipt and the reaction
-// name the person as the sender, so the reaction key says the message is not
-// the bot's own.
+// In a private chat the bot marks the message read, reacts to it, goes
+// online and shows "typing", in that order, then replies and goes offline.
+// The receipt and the reaction name the person as the sender, so the
+// reaction key says the message is not the bot's own.
 func TestSignalsGoBeforeThePrivateReply(t *testing.T) {
 	h := newHarness(t, testConfig)
 	h.receive(h.privateText("3A01", "ping"))
 	h.pass()
 
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "offline")
 	chat := lidJID(allowedLID)
 
 	read := h.sender.callsOf("read")[0]
@@ -60,10 +60,12 @@ func TestSignalsGoBeforeThePrivateReply(t *testing.T) {
 
 	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=read", "id=3A01", "route=main", "took=")
 	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=reaction", "id=3A01", "emoji=👀", "reaction_id=3EB0REACT", "took=")
+	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=online", "id=3A01", "took=")
 	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=typing", "id=3A01", "took=")
 	h.log.wantLine(t, "outcome=replied", "id=3A01", "send_took=")
-	if n := h.log.count("msg=signal"); n != 3 {
-		t.Errorf("%d signal lines, want 3", n)
+	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=offline", "id=3A01", "took=")
+	if n := h.log.count("msg=signal"); n != 5 {
+		t.Errorf("%d signal lines, want 5", n)
 	}
 }
 
@@ -74,7 +76,7 @@ func TestSignalsNameTheAuthorInGroups(t *testing.T) {
 	h.receive(h.groupTag(enabledGroup, "3A02", "ping"))
 	h.pass()
 
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "offline")
 	group, _ := types.ParseJID(enabledGroup)
 	author := lidJID(otherLID)
 
@@ -95,7 +97,7 @@ func TestSignalsGoBeforeAFileConfirmation(t *testing.T) {
 	h := newHarness(t, testConfig)
 	h.receive(h.privateImage("3A03"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "offline")
 	h.log.wantLine(t, "outcome=file_ack", "id=3A03", "send_took=")
 }
 
@@ -137,7 +139,7 @@ func TestAFailedSignalDoesNotStopTheReply(t *testing.T) {
 	h.receive(h.privateText("3A07", "ping"))
 	h.pass()
 
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "offline")
 	h.log.wantLine(t, "msg=signal", "level=WARN", "outcome=failed", "signal=read", "id=3A07", "took=", "err=\"read failed\"")
 	h.log.wantLine(t, "msg=signal", "level=WARN", "outcome=failed", "signal=reaction", "emoji=👀", "timed out")
 	h.log.wantLine(t, "msg=signal", "level=WARN", "outcome=failed", "signal=typing", "websocket not connected")
@@ -159,7 +161,7 @@ func TestGroupMessageWithoutAuthor(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.pass()
-	wantKinds(t, h.sender, "typing", "send")
+	wantKinds(t, h.sender, "online", "typing", "send", "offline")
 	h.log.wantLine(t, "outcome=failed", "signal=read", "saved without its author")
 	h.log.wantLine(t, "outcome=failed", "signal=reaction", "saved without its author")
 }
@@ -171,13 +173,13 @@ func TestRetriesResendWithoutSignals(t *testing.T) {
 	h.sender.errs = []error{fmt.Errorf("send: %w", whatsmeow.ErrMessageTimedOut)}
 	h.receive(h.privateText("3A09", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "wait", "send", "paused")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "wait", "send", "paused", "offline")
 	h.log.wantLine(t, "msg=signal", "outcome=sent", "signal=paused", "id=3A09")
 	h.log.wantLine(t, "outcome=retry", "id=3A09", "attempt=1")
 
 	h.advance(retryWaits[0])
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "wait", "send", "paused", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "wait", "send", "paused", "offline", "send")
 	h.log.wantLine(t, "outcome=replied", "id=3A09", "attempt=2")
 }
 
@@ -191,7 +193,7 @@ func TestResendAfterARestartHasNoSignals(t *testing.T) {
 	h.restart(testConfig)
 	h.advance(retryWaits[0])
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send", "paused", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "paused", "offline", "send")
 }
 
 // A permanent failure also clears "typing".
@@ -200,33 +202,47 @@ func TestPermanentFailureClearsTyping(t *testing.T) {
 	h.sender.errs = []error{fmt.Errorf("failed to get group members: %w", whatsmeow.ErrNotInGroup)}
 	h.receive(h.groupTag(enabledGroup, "3A0B", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send", "paused")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "paused", "offline")
 	h.log.wantLine(t, "outcome=failed", "id=3A0B", "attempt=1")
 }
 
-// Without a connection the bot does not try to clear "typing"; when the
-// connection is back, the reply goes out without signals.
+// Without a connection the bot tries neither to clear "typing" nor to go
+// offline; when the connection is back, the reply goes out without signals.
 func TestNoConnectionLeavesTheSignalsAlone(t *testing.T) {
 	h := newHarness(t, testConfig)
 	h.sender.errs = []error{whatsmeow.ErrNotConnected}
 	h.receive(h.privateText("3A0C", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send")
 	h.log.wantLine(t, "outcome=send_deferred", "id=3A0C")
 
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "send")
 	h.log.wantLine(t, "outcome=replied", "id=3A0C", "attempt=1")
 }
 
-// "typing" also stays off when it did not go out, even if the send fails.
+// When "typing" did not go out there is nothing to clear, even if the send
+// fails; the bot still goes offline.
 func TestNoPausedWhenTypingFailed(t *testing.T) {
 	h := newHarness(t, testConfig)
 	h.sender.typingErr = errors.New("typing failed")
 	h.sender.errs = []error{whatsmeow.ErrMessageTimedOut}
 	h.receive(h.privateText("3A0D", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send", "offline")
+}
+
+// If going online fails (for example, a session without its profile name),
+// "typing" is still tried and the bot does not go offline: it never went
+// online.
+func TestOnlineFailureDoesNotStopTyping(t *testing.T) {
+	h := newHarness(t, testConfig)
+	h.sender.presenceErr = whatsmeow.ErrNoPushName
+	h.receive(h.privateText("3A11", "ping"))
+	h.pass()
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "send")
+	h.log.wantLine(t, "msg=signal", "level=WARN", "outcome=failed", "signal=online", "id=3A11", "PushName")
+	h.log.wantLine(t, "outcome=replied", "id=3A11")
 }
 
 // The route's reply_delay goes between "typing" and the send, and counts in
@@ -235,7 +251,7 @@ func TestReplyDelayWaitsAfterTyping(t *testing.T) {
 	h := newHarness(t, testConfigWithDelay)
 	h.receive(h.privateText("3A0E", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "read", "reaction", "typing", "wait", "send")
+	wantKinds(t, h.sender, "read", "reaction", "online", "typing", "wait", "send", "offline")
 	if waits := h.sender.callsOf("wait"); waits[0].delay != 8*time.Second {
 		t.Errorf("waited %v, want 8s", waits[0].delay)
 	}
@@ -253,7 +269,7 @@ func TestSignalsForChoosesTheSignals(t *testing.T) {
 	}
 	h.receive(h.privateText("3A0F", "ping"))
 	h.pass()
-	wantKinds(t, h.sender, "typing", "send")
+	wantKinds(t, h.sender, "online", "typing", "send", "offline")
 	if !slices.Equal(routes, []string{"main"}) {
 		t.Errorf("signalsFor asked for %v, want [main]", routes)
 	}
@@ -294,6 +310,11 @@ func TestShutdownCutsTheReplyDelay(t *testing.T) {
 		t.Fatalf("sends = %v, want the reply", sends)
 	}
 	h.log.wantLine(t, "outcome=replied", "id=3A10")
+	// Going offline is skipped too: the disconnect that follows takes care
+	// of it.
+	if kinds := h.sender.kinds(); kinds[len(kinds)-1] != "send" {
+		t.Errorf("calls = %v, want the reply last", kinds)
+	}
 	h.wantNothingOpen()
 }
 

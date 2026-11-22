@@ -12,17 +12,23 @@ import (
 //
 // They go out only for a message that has a reply to send, in the attempt
 // that builds the reply, between storing it and sending it: read, reaction,
-// typing, the route's reply_delay, and then the reply. A retry, or a resend
-// after a restart, only sends the stored reply. If the send fails and the bot
-// showed "typing", it clears it ("paused"); without a connection it does not
-// try. A signal never stops a reply: each one has its own time limit, and one
+// online, typing, the route's reply_delay, the reply, and offline once its
+// outcome is recorded. A retry, or a resend after a restart, only sends the
+// stored reply. If the send fails and the bot showed "typing", it clears it
+// ("paused"); without a connection it tries neither that nor going offline.
+// A signal never stops a reply: each one has its own time limit, and one
 // that fails is logged and the rest go on.
 //
-// In whatsmeow the read receipt and "typing" are single frames on the socket
-// that do not wait for the server. The reaction is a whole message: it takes
-// the lock every send shares and waits for the server, like a reply. The bot
-// never marks itself online: while a linked device is online, WhatsApp stops
-// sending notifications to the phone.
+// "typing" needs the bot to be online: in the homelab (21/11/2026), sent from
+// a device that was not online, it showed neither in a private chat nor in a
+// group. So the bot marks itself online right before it, and offline again
+// after the reply: while a linked device is online, WhatsApp stops sending
+// notifications to the phone, and contacts may see the number "online".
+//
+// In whatsmeow the read receipt, "typing" and online or offline are single
+// frames on the socket that do not wait for the server. The reaction is a
+// whole message: it takes the lock every send shares and waits for the
+// server, like a reply.
 
 // signalTimeout bounds each signal: it is the most one signal can delay a
 // reply.
@@ -35,7 +41,14 @@ type signals struct {
 	read bool
 	// reaction is the emoji; "" for no reaction.
 	reaction string
-	typing   bool
+	// typing also puts the bot online for the reply, which "typing" needs.
+	typing bool
+}
+
+// shown is what showSignals managed to send, for what has to be undone after
+// the reply: "typing" if the send fails, online in any case.
+type shown struct {
+	typing, online bool
 }
 
 // fixedSignals is what every answered message gets for now, in every route.
@@ -49,10 +62,10 @@ var fixedSignals = signals{read: true, reaction: "👀", typing: true}
 func fixedSignalsFor(string) signals { return fixedSignals }
 
 // showSignals sends the signals of saved's route for the message id in chat,
-// in order: read, reaction, typing. It reports whether "typing" went out, so
-// a failed send can clear it. At shutdown the signals left are skipped and
+// in order: read, reaction, online, typing. It reports what went out, so it
+// can be undone after the send. At shutdown the signals left are skipped and
 // the reply goes out without them.
-func (w *worker) showSignals(ctx context.Context, saved savedMessage, chat types.JID, id types.MessageID, base []any) (typing bool) {
+func (w *worker) showSignals(ctx context.Context, saved savedMessage, chat types.JID, id types.MessageID, base []any) (out shown) {
 	sig := w.signalsFor(saved.Route)
 	sender, senderErr := saved.sender(chat)
 	if sig.read {
@@ -77,17 +90,27 @@ func (w *worker) showSignals(ctx context.Context, saved savedMessage, chat types
 		})
 	}
 	if sig.typing {
-		typing = w.signal(ctx, "typing", base, func(ctx context.Context) ([]any, error) {
+		out.online = w.signal(ctx, "online", base, func(ctx context.Context) ([]any, error) {
+			return nil, w.setOnline(ctx, true)
+		})
+		out.typing = w.signal(ctx, "typing", base, func(ctx context.Context) ([]any, error) {
 			return nil, w.setTyping(ctx, chat, true)
 		})
 	}
-	return typing
+	return out
 }
 
 // clearTyping stops "typing" in chat after a send that did not go out.
 func (w *worker) clearTyping(ctx context.Context, chat types.JID, base []any) {
 	w.signal(ctx, "paused", base, func(ctx context.Context) ([]any, error) {
 		return nil, w.setTyping(ctx, chat, false)
+	})
+}
+
+// goOffline takes the bot offline again after a reply.
+func (w *worker) goOffline(ctx context.Context, base []any) {
+	w.signal(ctx, "offline", base, func(ctx context.Context) ([]any, error) {
+		return nil, w.setOnline(ctx, false)
 	})
 }
 
@@ -111,6 +134,16 @@ func (w *worker) setTyping(ctx context.Context, chat types.JID, on bool) error {
 		state = types.ChatPresenceComposing
 	}
 	return w.client.SendChatPresence(ctx, chat, state, types.ChatPresenceMediaText)
+}
+
+// setOnline marks the bot online, or offline. It is not tied to a chat:
+// every contact allowed to see the number's presence sees it.
+func (w *worker) setOnline(ctx context.Context, on bool) error {
+	state := types.PresenceUnavailable
+	if on {
+		state = types.PresenceAvailable
+	}
+	return w.client.SendPresence(ctx, state)
 }
 
 // signal runs one signal within signalTimeout and logs it, sent or failed,

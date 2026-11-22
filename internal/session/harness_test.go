@@ -143,8 +143,8 @@ type sent struct {
 }
 
 // call is one call to the fake sender, a reply or a signal, in the order
-// they happened. kind is send, read, reaction, typing or paused; wait is the
-// harness waiting a reply_delay.
+// they happened. kind is send, read, reaction, online, typing, paused or
+// offline; wait is the harness waiting a reply_delay.
 type call struct {
 	kind   string
 	chat   types.JID
@@ -161,19 +161,20 @@ var reactionBuilder = whatsmeow.NewClient(botDevice(), nil)
 
 // fakeSender stands in for whatsmeow.Client. SendMessage returns the queued
 // errors in order and then succeeds. If block is set, each send waits for
-// it (or for its context) before returning. Reactions, read receipts and
-// "typing" have their own errors and never block.
+// it (or for its context) before returning. Reactions, read receipts,
+// "typing" and presence have their own errors and never block.
 type fakeSender struct {
-	mu        sync.Mutex
-	sends     []sent
-	calls     []call
-	errs      []error
-	reactErrs []error
-	readErr   error
-	typingErr error
-	ids       int
-	block     chan struct{}
-	started   chan struct{}
+	mu          sync.Mutex
+	sends       []sent
+	calls       []call
+	errs        []error
+	reactErrs   []error
+	readErr     error
+	typingErr   error
+	presenceErr error
+	ids         int
+	block       chan struct{}
+	started     chan struct{}
 	// typed, if set, receives a value each time "typing" is shown.
 	typed chan struct{}
 }
@@ -202,6 +203,17 @@ func (f *fakeSender) SendChatPresence(ctx context.Context, jid types.JID, state 
 		typed <- struct{}{}
 	}
 	return err
+}
+
+func (f *fakeSender) SendPresence(ctx context.Context, state types.Presence) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kind := "offline"
+	if state == types.PresenceAvailable {
+		kind = "online"
+	}
+	f.calls = append(f.calls, call{kind: kind})
+	return f.presenceErr
 }
 
 // record adds a call made outside the sender, such as the harness waiting.
