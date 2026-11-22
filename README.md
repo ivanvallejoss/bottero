@@ -8,7 +8,7 @@ Responde con mensajes fijos que salen de la configuración. Nunca inicia una con
 
 La configuración se organiza en **rutas**. Cada ruta tiene un nombre, los chats que atiende (personas, para los privados con ellas, y grupos) y sus reglas: palabras clave, respuesta por defecto, confirmaciones de archivos, aviso de demora y espera antes de responder. Así un mismo número atiende chats distintos con comportamientos distintos. Un chat que no está en ninguna ruta no recibe respuesta. Cada chat está en una sola ruta.
 
-No responde a mensajes del propio número, a ediciones ni a mensajes que no sean texto, imagen o documento. No marca mensajes como leídos ni muestra "escribiendo". Los mensajes que llegaron mientras el bot estaba desconectado se responden al reconectar, salvo los que la persona mandó hace más de 24 horas (ver "Mensajes pendientes").
+No responde a mensajes del propio número, a ediciones ni a mensajes que no sean texto, imagen o documento. Antes de cada respuesta marca el mensaje como leído, le reacciona con 👀 y muestra "escribiendo" (ver "Señales de conversación"). Los mensajes que llegaron mientras el bot estaba desconectado se responden al reconectar, salvo los que la persona mandó hace más de 24 horas (ver "Mensajes pendientes").
 
 - **Privados:** responde si el número del remitente está en el `people` de una ruta, con las reglas de esa ruta. Si el texto completo coincide con una palabra clave, responde con la suya; si no, con `default_reply`, o se queda en silencio si está vacío. Responde con texto plano, sin citar.
 - **Grupos:** responde solo si el mensaje etiqueta al bot con una mención explícita (`@`) y el grupo está en el `groups` de una ruta. La ruta la decide el grupo: responde a cualquier miembro, esté o no en alguna ruta. Saca del texto las menciones del bot (con su LID y con su número), sin tocar las de otro identificador que empiece con los mismos dígitos, y compara el resto con las palabras clave; si no coincide, responde con `default_reply`, o se queda en silencio si está vacío. La respuesta cita el mensaje que lo etiquetó. Citar un mensaje del bot sin `@` no cuenta como etiqueta.
@@ -30,7 +30,8 @@ whatsmeow entrega los mensajes de a uno: mientras un handler no termina, no proc
 2. Busca la ruta por su nombre en la configuración que tiene cargada. Si ya no existe (se borró o se renombró antes de un reinicio), lo cierra sin responder (`route_missing`), como un chat sin ruta. Si existe, usa sus reglas actuales: un cambio en una palabra clave vale también para un mensaje que estaba esperando.
 3. Decide la respuesta con esas reglas. Si no hay nada que responder, lo cierra (`no_match`).
 4. Arma la respuesta, le fija un id y guarda las dos cosas antes de enviar. Si la persona mandó el mensaje hace 15 minutos o más, la respuesta empieza con el `delay_notice` de la ruta, en el mismo mensaje.
-5. Envía. Si el envío sale bien, lo cierra.
+5. Marca el mensaje como leído, le reacciona y muestra "escribiendo". Si la ruta tiene `reply_delay`, espera ese tiempo (ver "Señales de conversación").
+6. Envía. Si el envío sale bien, lo cierra.
 
 Si el proceso muere entre enviar y anotar el resultado, al arrancar el worker reenvía la misma respuesta con el mismo id. Probado el 19/11/2026: el servidor acepta el segundo envío y en el teléfono se ve un solo mensaje, en privado y en grupo (iPhone; Android y WhatsApp Web sin probar). Por la misma razón, un cambio en la configuración no cambia una respuesta que ya está armada (se envía aunque su ruta ya no exista), y el aviso de demora se decide una sola vez: una respuesta que salió a tiempo en el primer intento no lo suma en un reintento.
 
@@ -42,9 +43,29 @@ Si el envío falla:
 
 Al cerrar un mensaje se borran su contenido y su respuesta. Queda una marca, sin remitente ni contenido, durante 14 días (el plazo en que el servidor de WhatsApp puede volver a entregar un mensaje), para reconocer las reentregas. Cuando el worker se queda sin mensajes pendientes, trunca el WAL de `state.db`, donde quedan copias viejas de las páginas con el texto.
 
-**Apagado.** Con `systemctl stop` o `restart`: el worker deja de tomar mensajes y termina el envío en curso (hasta 30 s); después el bot se desconecta, espera a que termine un handler en curso y cierra las bases. Un mensaje que llega en esos segundos queda guardado y se responde al arrancar.
+**Apagado.** Con `systemctl stop` o `restart`: el worker deja de tomar mensajes, saltea las señales y la espera que falten y termina el envío en curso (hasta 30 s); después el bot se desconecta, espera a que termine un handler en curso y cierra las bases. Un mensaje que llega en esos segundos queda guardado y se responde al arrancar.
 
 El historial que manda el teléfono llega como eventos `HistorySync`, no como mensajes, y nunca se responde.
+
+### Señales de conversación
+
+Antes de enviar una respuesta, el worker le muestra a la persona que tomó el mensaje y que está respondiendo, en este orden:
+
+1. **Leído.** Marca el mensaje como leído. En privado, la persona ve los tildes azules si las confirmaciones de lectura están prendidas en los dos teléfonos, el del número dedicado y el suyo: WhatsApp lo hace recíproco, y si el número dedicado las tiene apagadas whatsmeow marca el mensaje leído solo en los dispositivos propios. En un grupo, la lectura le llega solo al autor del mensaje.
+2. **Reacción.** Reacciona con 👀 al mensaje, y la reacción queda puesta después de responder. Es un experimento: en un grupo marca sobre el mensaje cuál tomó el bot, cosa que no hacen ni la lectura ni "escribiendo", y WhatsApp le puede notificar la reacción a la persona aunque no tenga el chat abierto. Con una respuesta rápida, eso son dos notificaciones por mensaje.
+3. **Escribiendo.** Muestra "escribiendo" en el chat. El mensaje de la respuesta lo borra.
+
+Después espera el `reply_delay` de la ruta, si tiene, y envía.
+
+- Solo reciben señales los mensajes que van a tener respuesta: uno vencido, sin ruta o sin nada que responder no recibe ninguna.
+- Las señales salen una sola vez, en el intento que arma la respuesta. Un reintento, o el reenvío después de un reinicio, solo envía la respuesta guardada, sin señales ni espera.
+- Si el envío falla (se va a reintentar o se cierra como `failed`) y el bot mostró "escribiendo", lo borra. Sin conexión no lo intenta.
+- Una señal nunca frena una respuesta: cada una tiene un tope de 10 s, y la que falla queda en el registro y la respuesta sale igual.
+- Las tres señales son las mismas para todas las rutas; no se configuran. En el código, cada señal es una operación del worker y una sola función elige cuáles van para cada mensaje.
+
+El bot nunca se marca "en línea". whatsmeow no lo pide para mostrar "escribiendo", y mientras un dispositivo vinculado está en línea WhatsApp deja de mandar notificaciones al teléfono.
+
+En el commit fijado de whatsmeow, la lectura y "escribiendo" son un solo frame en el socket: no toman el candado de los envíos ni esperan respuesta del servidor. La primera lectura después de arrancar consulta además la configuración de privacidad del número. La reacción, en cambio, es un mensaje completo: toma el candado, se cifra también para el teléfono dedicado y espera la confirmación del servidor, como una respuesta.
 
 ## Puesta en marcha
 
@@ -284,8 +305,8 @@ Solo para mensajes privados de texto, imágenes o documentos de personas que est
 | `outcome` | Qué significa |
 |---|---|
 | `queued` | El handler guardó el mensaje; el worker lo va a responder. En privados, `matched_via` dice por qué identificador se reconoció al remitente (`sender`, `sender_alt` o `lid_map`); en grupos, `mentioned_as` dice con cuál identidad del bot llegó la mención (`lid` o `pn`). |
-| `replied` | Respondió. Incluye `keyword` (vacío si usó la respuesta por defecto), `default_reply`, `delay_notice` (si la respuesta llevó el aviso de demora), `reply_id` (el id del mensaje enviado), `attempt` (en qué intento salió) y `waited` (cuánto pasó desde que se guardó), además de `matched_via` o `mentioned_as`. |
-| `file_ack` | Confirmó una imagen o un documento. `media` dice cuál (`image` o `document`); incluye `delay_notice`, `reply_id`, `attempt` y `waited`. Si la plantilla de ese tipo está vacía, la decisión es `no_match` con `media`. |
+| `replied` | Respondió. Incluye `keyword` (vacío si usó la respuesta por defecto), `default_reply`, `delay_notice` (si la respuesta llevó el aviso de demora), `reply_id` (el id del mensaje enviado), `attempt` (en qué intento salió), `waited` (cuánto pasó desde que se guardó, con las señales y la espera incluidas) y `send_took` (cuánto tardó el envío de la respuesta), además de `matched_via` o `mentioned_as`. |
+| `file_ack` | Confirmó una imagen o un documento. `media` dice cuál (`image` o `document`); incluye `delay_notice`, `reply_id`, `attempt`, `waited` y `send_took`. Si la plantilla de ese tipo está vacía, la decisión es `no_match` con `media`. |
 | `no_match` | El texto no coincide con ninguna palabra clave y la ruta tiene `default_reply` vacío, o la plantilla del tipo de archivo está vacía. Silencio. |
 | `no_route` | Etiquetaron al bot en un grupo que no está en ninguna ruta. Silencio; no se guarda. El `chat` es el JID para agregarlo a una ruta. |
 | `route_missing` | La ruta del mensaje ya no está en la configuración: se borró o se renombró entre que el handler lo guardó y el worker lo tomó, o lo guardó una versión sin rutas (`route=""`). Silencio. |
@@ -299,6 +320,22 @@ Solo para mensajes privados de texto, imágenes o documentos de personas que est
 | `state_error` | Error de la base `state.db` en el worker. El mensaje queda como estaba y el worker lo vuelve a tomar a los 5 segundos. |
 
 Con `msg=state` aparecen dos líneas más: `outcome=pruned` cuando se borran marcas de más de 14 días (`records` dice cuántas) y `outcome=state_error` cuando falla la base fuera de un mensaje.
+
+### Señales (`component=responder`, `msg=signal`)
+
+Cada señal enviada o fallida deja una línea, con el `id`, el `chat` y la `route` del mensaje. Un mensaje respondido sin problemas deja tres: `read`, `reaction` y `typing`.
+
+| Campo | Qué es |
+|---|---|
+| `outcome` | `sent` si salió; `failed` si no, con nivel WARN y el error en `err`. |
+| `signal` | `read`, `reaction`, `typing`, o `paused` (borra el "escribiendo" después de un envío fallido). |
+| `took` | Cuánto tardó la señal. Como el bot responde de a un mensaje, es lo que la señal le suma a la respuesta. |
+| `emoji`, `reaction_id` | Solo en `reaction`: el emoji y el id del mensaje de la reacción. |
+
+```
+msg=signal component=responder outcome=sent signal=read id=3A... chat=...@lid route=personal took=1.2ms
+msg=signal component=responder outcome=sent signal=reaction id=3A... chat=...@lid route=personal emoji=👀 reaction_id=3EB0... took=310ms
+```
 
 ### Campos de un mensaje (`type=Message`)
 

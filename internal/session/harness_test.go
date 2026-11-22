@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
@@ -134,23 +135,103 @@ func (s *syncBuffer) count(parts ...string) int {
 	return n
 }
 
-// sent is one call to SendMessage.
+// sent is one call to SendMessage with a reply.
 type sent struct {
 	to  types.JID
 	msg *waE2E.Message
 	id  types.MessageID
 }
 
+// call is one call to the fake sender, a reply or a signal, in the order
+// they happened. kind is send, read, reaction, typing or paused; wait is the
+// harness waiting a reply_delay.
+type call struct {
+	kind   string
+	chat   types.JID
+	sender types.JID         // read
+	ids    []types.MessageID // read
+	key    *waCommon.MessageKey
+	emoji  string        // reaction
+	delay  time.Duration // wait
+}
+
+// reactionBuilder builds reactions with whatsmeow's own code, so the tests
+// see the message key the real client would send.
+var reactionBuilder = whatsmeow.NewClient(botDevice(), nil)
+
 // fakeSender stands in for whatsmeow.Client. SendMessage returns the queued
 // errors in order and then succeeds. If block is set, each send waits for
-// it (or for its context) before returning.
+// it (or for its context) before returning. Reactions, read receipts and
+// "typing" have their own errors and never block.
 type fakeSender struct {
-	mu      sync.Mutex
-	sends   []sent
-	errs    []error
-	ids     int
-	block   chan struct{}
-	started chan struct{}
+	mu        sync.Mutex
+	sends     []sent
+	calls     []call
+	errs      []error
+	reactErrs []error
+	readErr   error
+	typingErr error
+	ids       int
+	block     chan struct{}
+	started   chan struct{}
+	// typed, if set, receives a value each time "typing" is shown.
+	typed chan struct{}
+}
+
+func (f *fakeSender) MarkRead(ctx context.Context, ids []types.MessageID, timestamp time.Time, chat, sender types.JID, receiptTypeExtra ...types.ReceiptType) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call{kind: "read", chat: chat, sender: sender, ids: ids})
+	return f.readErr
+}
+
+func (f *fakeSender) BuildReaction(chat, sender types.JID, id types.MessageID, reaction string) *waE2E.Message {
+	return reactionBuilder.BuildReaction(chat, sender, id, reaction)
+}
+
+func (f *fakeSender) SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error {
+	f.mu.Lock()
+	kind := "typing"
+	if state == types.ChatPresencePaused {
+		kind = "paused"
+	}
+	f.calls = append(f.calls, call{kind: kind, chat: jid})
+	err, typed := f.typingErr, f.typed
+	f.mu.Unlock()
+	if kind == "typing" && typed != nil {
+		typed <- struct{}{}
+	}
+	return err
+}
+
+// record adds a call made outside the sender, such as the harness waiting.
+func (f *fakeSender) record(c call) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, c)
+}
+
+// kinds is the kind of every call so far, in order.
+func (f *fakeSender) kinds() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.calls))
+	for i, c := range f.calls {
+		out[i] = c.kind
+	}
+	return out
+}
+
+func (f *fakeSender) callsOf(kind string) []call {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []call
+	for _, c := range f.calls {
+		if c.kind == kind {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (f *fakeSender) GenerateMessageID() types.MessageID {
@@ -161,12 +242,26 @@ func (f *fakeSender) GenerateMessageID() types.MessageID {
 }
 
 func (f *fakeSender) SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	if r := msg.GetReactionMessage(); r != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, call{kind: "reaction", chat: to, key: r.GetKey(), emoji: r.GetText()})
+		if len(f.reactErrs) > 0 {
+			err := f.reactErrs[0]
+			f.reactErrs = f.reactErrs[1:]
+			return whatsmeow.SendResponse{}, err
+		}
+		f.ids++
+		return whatsmeow.SendResponse{ID: types.MessageID(fmt.Sprintf("3EB0REACT%04d", f.ids)), Timestamp: time.Now()}, nil
+	}
+
 	var id types.MessageID
 	if len(extra) > 0 {
 		id = extra[0].ID
 	}
 	f.mu.Lock()
 	f.sends = append(f.sends, sent{to: to, msg: msg, id: id})
+	f.calls = append(f.calls, call{kind: "send", chat: to})
 	var err error
 	if len(f.errs) > 0 {
 		err, f.errs = f.errs[0], f.errs[1:]
@@ -237,6 +332,11 @@ func (h *harness) open(cfgBody string) {
 
 	h.w = newWorker(st, resp, h.sender, logger)
 	h.w.now = h.clock
+	// The reply_delay passes on the harness clock, at once.
+	h.w.wait = func(ctx context.Context, d time.Duration) {
+		h.sender.record(call{kind: "wait", delay: d})
+		h.advance(d)
+	}
 	h.w.connected.Store(true)
 	h.in = newInbox(device, cfg, resp, st, logger, func() { h.wakes++ })
 	h.in.now = h.clock

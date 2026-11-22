@@ -2,9 +2,12 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
@@ -81,6 +84,23 @@ func (s savedMessage) reply(messageID, text string) (*waE2E.Message, error) {
 	return quotedReply(text, messageID, s.Author, quoted), nil
 }
 
+// sender is who sent the message, as the read receipt and the reaction name
+// it: in a group, the author; in a private chat, the chat itself. Nothing new
+// is stored for the signals.
+func (s savedMessage) sender(chat types.JID) (types.JID, error) {
+	if !s.Group {
+		return chat, nil
+	}
+	if s.Author == "" {
+		return types.EmptyJID, errors.New("the group message was saved without its author")
+	}
+	author, err := types.ParseJID(s.Author)
+	if err != nil {
+		return types.EmptyJID, fmt.Errorf("author of the group message: %w", err)
+	}
+	return author, nil
+}
+
 // builtReply is a reply as the worker built it at the first attempt. It is
 // stored as JSON with the message while it is sending, so every attempt
 // sends this same reply with the same id, even after a restart or a change
@@ -95,6 +115,9 @@ type builtReply struct {
 	Default bool   `json:"default,omitempty"`
 	// DelayNotice is true when the reply starts with the delay notice.
 	DelayNotice bool `json:"delay_notice,omitempty"`
+	// Delay is the route's reply_delay. It is not stored: only the attempt
+	// that builds the reply waits; a retry sends at once.
+	Delay time.Duration `json:"-"`
 }
 
 func encode(v any) ([]byte, error) { return json.Marshal(v) }

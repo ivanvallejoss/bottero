@@ -46,17 +46,21 @@ const (
 // attempts in all.
 var retryWaits = []time.Duration{10 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute}
 
-// sender is the part of whatsmeow.Client the worker uses.
+// sender is the part of whatsmeow.Client the worker uses: sending replies
+// and the conversation signals.
 type sender interface {
 	GenerateMessageID() types.MessageID
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+	MarkRead(ctx context.Context, ids []types.MessageID, timestamp time.Time, chat, sender types.JID, receiptTypeExtra ...types.ReceiptType) error
+	BuildReaction(chat, sender types.JID, id types.MessageID, reaction string) *waE2E.Message
+	SendChatPresence(ctx context.Context, jid types.JID, state types.ChatPresence, media types.ChatPresenceMedia) error
 }
 
 var _ sender = (*whatsmeow.Client)(nil)
 
 // worker answers the messages the inbox saved, one at a time and in the
 // order they arrived within each chat. It is the only part of the bot that
-// sends.
+// sends: the replies and the conversation signals (see signals.go).
 type worker struct {
 	store     *state.Store
 	responder *responder.Responder
@@ -67,16 +71,22 @@ type worker struct {
 	// connected follows whatsmeow's Connected and Disconnected events. The
 	// worker sends only while it is true.
 	connected atomic.Bool
+	// signalsFor says which conversation signals a message of a route gets.
+	signalsFor func(route string) signals
+	// wait waits the reply_delay before a reply, or until ctx ends.
+	wait func(ctx context.Context, d time.Duration)
 }
 
 func newWorker(st *state.Store, resp *responder.Responder, client sender, logger *slog.Logger) *worker {
 	return &worker{
-		store:     st,
-		responder: resp,
-		client:    client,
-		log:       logger.With("component", "responder"),
-		now:       time.Now,
-		wake:      make(chan struct{}, 1),
+		store:      st,
+		responder:  resp,
+		client:     client,
+		log:        logger.With("component", "responder"),
+		now:        time.Now,
+		wake:       make(chan struct{}, 1),
+		signalsFor: fixedSignalsFor,
+		wait:       waitFor,
 	}
 }
 
@@ -190,7 +200,9 @@ func (w *worker) pass(ctx context.Context) time.Time {
 
 // attend takes one message through to its outcome, or to its next attempt.
 // The writes to the state database, and the send itself, do not stop when
-// ctx ends: a message is never left halfway.
+// ctx ends: a message is never left halfway. The conversation signals and
+// the reply_delay do stop: at shutdown the reply goes out without what is
+// left of them.
 func (w *worker) attend(ctx context.Context, job state.Job) result {
 	db := context.WithoutCancel(ctx)
 	base := []any{"id", job.MessageID, "chat", job.Chat}
@@ -209,6 +221,9 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 		return w.finish(db, job, "expired", base, how, []any{"age", age.Round(time.Second).String()})
 	}
 
+	// fresh: this attempt builds the reply. Only then do the signals and the
+	// reply_delay come before the send; later attempts only resend.
+	fresh := !job.Sending()
 	built, ok, err := w.prepare(db, &job, saved)
 	var unusable unusableError
 	if errors.Is(err, errRouteMissing) {
@@ -234,14 +249,24 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 		return w.finish(db, job, "failed", base, how, []any{"err", err})
 	}
 
+	typing := false
+	if fresh {
+		typing = w.showSignals(ctx, saved, chat, types.MessageID(job.MessageID), base)
+		if built.Delay > 0 && ctx.Err() == nil {
+			w.wait(ctx, built.Delay)
+		}
+	}
+
 	sendCtx, cancel := context.WithTimeout(db, sendTimeout)
+	start := time.Now()
 	resp, err := w.client.SendMessage(sendCtx, chat, out, whatsmeow.SendRequestExtra{ID: job.ReplyID})
+	sendTook := time.Since(start).Round(time.Millisecond)
 	cancel()
 	attempt := job.Attempts + 1
 
 	if err == nil {
 		attrs := []any{"delay_notice", built.DelayNotice, "reply_id", resp.ID, "attempt", attempt,
-			"waited", w.now().Sub(job.Received).Round(time.Millisecond).String()}
+			"waited", w.now().Sub(job.Received).Round(time.Millisecond).String(), "send_took", sendTook}
 		if built.Outcome == "replied" {
 			attrs = append([]any{"keyword", built.Keyword, "default_reply", built.Default}, attrs...)
 		}
@@ -249,11 +274,15 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 	}
 
 	failure := []any{"reply_id", job.ReplyID, "attempt", attempt, "err", err}
-	switch classify(err) {
-	case notConnected:
+	class := classify(err)
+	if class == notConnected {
 		w.log.Warn("decision", concat([]any{"outcome", "send_deferred"}, base, []any{"reply_id", job.ReplyID, "err", err})...)
 		return noConnection
-	case permanent:
+	}
+	if typing {
+		w.clearTyping(ctx, chat, base)
+	}
+	if class == permanent {
 		return w.finish(db, job, "failed", base, how, failure)
 	}
 	if attempt > len(retryWaits) {
@@ -319,6 +348,7 @@ func (w *worker) prepare(db context.Context, job *state.Job, saved savedMessage)
 	if decision.Outcome == responder.FileAck {
 		built = builtReply{Message: body, Outcome: "file_ack", DelayNotice: decision.DelayNotice}
 	}
+	built.Delay = decision.Delay
 	enc, err := encode(built)
 	if err != nil {
 		return builtReply{}, false, unusableError{err}
