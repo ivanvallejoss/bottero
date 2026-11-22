@@ -13,6 +13,7 @@ package responder
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ivanvallejoss/bottero/internal/config"
 )
@@ -108,6 +109,9 @@ type Decision struct {
 	DelayNotice bool
 	// Reply is the text to send (Reply and FileAck).
 	Reply string
+	// Delay is how long to wait, showing the bot is typing, before sending
+	// Reply: the reply_delay of the route (Reply and FileAck; 0 for none).
+	Delay time.Duration
 }
 
 // Responder answers with the fixed replies from the configuration.
@@ -161,16 +165,29 @@ func (r *Responder) Admit(m Message) (Admission, string) {
 // Answer decides what to reply to a message Admit admitted, with the rules
 // of its route: the keyword's reply if the whole text matches one, otherwise
 // the default reply; for an image or document, its confirmation. A file's
-// caption is not matched against the keywords.
+// caption is not matched against the keywords. A reply carries the route's
+// reply_delay.
 func (r *Responder) Answer(m Message) Decision {
 	rules, ok := r.cfg.Rules(m.Route)
 	if !ok {
 		return Decision{Outcome: RouteMissing}
 	}
+	var d Decision
 	if m.Media != nil {
-		return answerFile(rules, *m.Media)
+		d = answerFile(rules, *m.Media)
+	} else {
+		d = answerText(rules, m.Text)
 	}
-	if keyword, reply, ok := rules.Reply(m.Text); ok {
+	if d.Outcome == Reply || d.Outcome == FileAck {
+		d.Delay = rules.ReplyDelay()
+	}
+	return d
+}
+
+// answerText answers a text: the keyword's reply if the whole text matches
+// one, otherwise the default reply.
+func answerText(rules *config.Rules, text string) Decision {
+	if keyword, reply, ok := rules.Reply(text); ok {
 		return Decision{Outcome: Reply, Keyword: keyword, Reply: reply}
 	}
 	if reply := rules.DefaultReply(); reply != "" {

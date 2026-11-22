@@ -21,14 +21,14 @@ func writeConfig(t *testing.T, body string) string {
 	return path
 }
 
-// check logs one line per route, with where each text comes from, and no
-// phone numbers or group JIDs.
+// check logs one line per route, with where each text comes from and the
+// reply_delay, and no phone numbers or group JIDs.
 func TestCheckDescribesTheRoutes(t *testing.T) {
 	path := writeConfig(t, `{
 		"defaults": {"keywords": {"ping": "pong"}, "default_reply": "No entendí.", "delay_notice": "Perdón la demora."},
 		"routes": {
 			"personal": {"people": ["5493624000001"], "rules": {"delay_notice": ""}},
-			"familia": {"groups": ["120363000000000001@g.us"], "rules": {"keywords": {"cena": "A las 21."}, "image_ack": "Foto {size}"}}
+			"familia": {"groups": ["120363000000000001@g.us"], "rules": {"keywords": {"cena": "A las 21."}, "image_ack": "Foto {size}", "reply_delay": "8s"}}
 		}
 	}`)
 	var out bytes.Buffer
@@ -38,8 +38,8 @@ func TestCheckDescribesTheRoutes(t *testing.T) {
 	log := out.String()
 	for _, want := range []string{
 		`msg="configuration loaded" component=bottero routes=2`,
-		`msg="route loaded" component=bottero route=familia people=0 groups=1 keywords=2 own_keywords=1 default_reply=inherited image_ack=own document_ack=off delay_notice=inherited`,
-		`msg="route loaded" component=bottero route=personal people=1 groups=0 keywords=1 own_keywords=0 default_reply=inherited image_ack=off document_ack=off delay_notice=off`,
+		`msg="route loaded" component=bottero route=familia people=0 groups=1 keywords=2 own_keywords=1 default_reply=inherited image_ack=own document_ack=off delay_notice=inherited reply_delay=own reply_delay_value=8s`,
+		`msg="route loaded" component=bottero route=personal people=1 groups=0 keywords=1 own_keywords=0 default_reply=inherited image_ack=off document_ack=off delay_notice=off reply_delay=off reply_delay_value=0s`,
 		`msg="configuration is valid"`,
 	} {
 		if !strings.Contains(log, want) {

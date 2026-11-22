@@ -4,10 +4,11 @@
 //
 // A route has a name, the chats it covers (people, for private chats with
 // them, and groups) and its rules: keywords and their fixed replies, the
-// default reply, the confirmations for images and documents, and the notice
-// for late replies. A field the route leaves out comes from defaults; a text
-// field set to "" turns it off. The route's keywords are added to those of
-// defaults, and a keyword in both takes the route's reply.
+// default reply, the confirmations for images and documents, the notice for
+// late replies and the wait before each reply goes out. A field the route
+// leaves out comes from defaults; a text field set to "" turns it off. The
+// route's keywords are added to those of defaults, and a keyword in both
+// takes the route's reply.
 package config
 
 import (
@@ -21,7 +22,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// MaxReplyDelay is the longest reply_delay allowed. The bot answers one
+// message at a time, so the wait holds every chat, not only the route's; the
+// limit keeps a typo such as "8m" for "8s" from stopping the bot for minutes
+// on every message.
+const MaxReplyDelay = time.Minute
 
 // Placeholders each confirmation template may use. The responder fills them
 // in with the metadata the message carries.
@@ -60,6 +68,9 @@ type Rules struct {
 	documentAck string
 	// delayNotice goes before a reply that is late; "" means no notice.
 	delayNotice string
+	// replyDelay is how long the bot waits, showing it is typing, before a
+	// reply goes out; 0 means no wait.
+	replyDelay time.Duration
 }
 
 // Source says where a text field of a route comes from.
@@ -90,6 +101,10 @@ type RouteInfo struct {
 	ImageAck     Source
 	DocumentAck  Source
 	DelayNotice  Source
+	// ReplyDelay says where the route's reply_delay comes from, and
+	// ReplyDelayValue what it is (0 when off).
+	ReplyDelay      Source
+	ReplyDelayValue time.Duration
 }
 
 // Load reads and validates the configuration file at path.
@@ -171,6 +186,10 @@ func (r *Rules) DocumentAck() string { return r.documentAck }
 // message. "" means late replies go without a notice.
 func (r *Rules) DelayNotice() string { return r.delayNotice }
 
+// ReplyDelay is how long the bot waits, showing it is typing, before a reply
+// goes out. 0 means the reply goes out as soon as it is built.
+func (r *Rules) ReplyDelay() time.Duration { return r.replyDelay }
+
 // file, fileRoute and fileRules mirror the JSON layout. A text field that is
 // nil was left out of the file.
 type file struct {
@@ -190,6 +209,7 @@ type fileRules struct {
 	ImageAck     *string           `json:"image_ack"`
 	DocumentAck  *string           `json:"document_ack"`
 	DelayNotice  *string           `json:"delay_notice"`
+	ReplyDelay   *string           `json:"reply_delay"`
 }
 
 // level is one level of rules, defaults or a route, as the file sets it:
@@ -200,6 +220,8 @@ type level struct {
 	imageAck     *string
 	documentAck  *string
 	delayNotice  *string
+	// replyDelay is a text already checked to be a valid duration.
+	replyDelay *string
 }
 
 var routeNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
@@ -289,12 +311,18 @@ func parseLevel(loc string, raw *fileRules) (level, error) {
 		imageAck:     trimmed(raw.ImageAck),
 		documentAck:  trimmed(raw.DocumentAck),
 		delayNotice:  trimmed(raw.DelayNotice),
+		replyDelay:   trimmed(raw.ReplyDelay),
 	}
 	if err := checkPlaceholders(loc+".image_ack", lv.imageAck, ImagePlaceholders); err != nil {
 		return level{}, err
 	}
 	if err := checkPlaceholders(loc+".document_ack", lv.documentAck, DocumentPlaceholders); err != nil {
 		return level{}, err
+	}
+	if lv.replyDelay != nil && *lv.replyDelay != "" {
+		if _, err := parseReplyDelay(loc+".reply_delay", *lv.replyDelay); err != nil {
+			return level{}, err
+		}
 	}
 
 	// In file order would be nicer, but a map has none; sorted, the same file
@@ -343,7 +371,29 @@ func inherit(defaults, own level) (*Rules, RouteInfo) {
 	rules.imageAck, info.ImageAck = pick(own.imageAck, defaults.imageAck)
 	rules.documentAck, info.DocumentAck = pick(own.documentAck, defaults.documentAck)
 	rules.delayNotice, info.DelayNotice = pick(own.delayNotice, defaults.delayNotice)
+	var delay string
+	delay, info.ReplyDelay = pick(own.replyDelay, defaults.replyDelay)
+	if delay != "" {
+		// parseLevel already checked it.
+		rules.replyDelay, _ = parseReplyDelay("", delay)
+	}
+	info.ReplyDelayValue = rules.replyDelay
 	return rules, info
+}
+
+// parseReplyDelay reads a reply_delay written as a Go duration ("8s",
+// "500ms", "1m"). loc is where it is in the file, for the errors.
+func parseReplyDelay(loc, s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf(`%s: %q is not a duration (write it like "8s" or "500ms")`, loc, s)
+	case d < 0:
+		return 0, fmt.Errorf("%s: %q is negative", loc, s)
+	case d > MaxReplyDelay:
+		return 0, fmt.Errorf("%s: %q is longer than %s, the most allowed (the bot answers one message at a time, so the wait holds every chat)", loc, s, MaxReplyDelay)
+	}
+	return d, nil
 }
 
 // pick returns a text field of a route and where it comes from: the route's
@@ -423,6 +473,7 @@ var (
 		"image_ack":     ruleTextLayout,
 		"document_ack":  ruleTextLayout,
 		"delay_notice":  ruleTextLayout,
+		"reply_delay":   ruleTextLayout,
 	}}
 	routeLayout = &layout{kind: kindObject, fields: map[string]*layout{
 		"people": {kind: kindTexts},

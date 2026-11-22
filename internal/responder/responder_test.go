@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ivanvallejoss/bottero/internal/config"
 )
@@ -249,6 +250,37 @@ func TestAnswerUsesTheRouteOfTheMessage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := r.Answer(tt.msg); got != tt.want {
 				t.Errorf("Answer() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A reply and a file confirmation carry the reply_delay of their route;
+// silence carries none.
+func TestAnswerCarriesTheReplyDelayOfTheRoute(t *testing.T) {
+	r := newResponder(t, `{
+		"defaults": {"keywords": {"ping": "pong"}, "image_ack": "Imagen {size}", "reply_delay": "8s"},
+		"routes": {
+			"lenta": {"people": ["5493624000001"]},
+			"rapida": {"people": ["5493624000002"], "rules": {"reply_delay": ""}}
+		}
+	}`)
+	routed := func(m Message, route string) Message { m.Route = route; return m }
+	tests := []struct {
+		name string
+		msg  Message
+		want time.Duration
+	}{
+		{"keyword reply", routed(privateText(allowedPhone, "ping"), "lenta"), 8 * time.Second},
+		{"file confirmation", routed(privateFile(allowedPhone, image()), "lenta"), 8 * time.Second},
+		{"no match", routed(privateText(allowedPhone, "hola"), "lenta"), 0},
+		{"delay turned off in the route", routed(privateText(otherPhone, "ping"), "rapida"), 0},
+		{"route not in the configuration", routed(privateText(allowedPhone, "ping"), "borrada"), 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := r.Answer(tt.msg).Delay; got != tt.want {
+				t.Errorf("Answer().Delay = %v, want %v", got, tt.want)
 			}
 		})
 	}

@@ -175,8 +175,9 @@ func checkCmd(logger *slog.Logger, args []string) error {
 }
 
 // loadConfig loads the configuration and logs one line for it and one per
-// route: how many people, groups and keywords it has, and where each of its
-// texts comes from (own, inherited or off). No phone numbers or group JIDs.
+// route: how many people, groups and keywords it has, where each of its
+// texts comes from (own, inherited or off), and its reply_delay. No phone
+// numbers or group JIDs.
 func loadConfig(logger *slog.Logger, path string) (*config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
@@ -188,7 +189,8 @@ func loadConfig(logger *slog.Logger, path string) (*config.Config, error) {
 		logger.Info("route loaded", "component", "bottero", "route", r.Name,
 			"people", r.People, "groups", r.Groups, "keywords", r.Keywords, "own_keywords", r.OwnKeywords,
 			"default_reply", string(r.DefaultReply), "image_ack", string(r.ImageAck),
-			"document_ack", string(r.DocumentAck), "delay_notice", string(r.DelayNotice))
+			"document_ack", string(r.DocumentAck), "delay_notice", string(r.DelayNotice),
+			"reply_delay", string(r.ReplyDelay), "reply_delay_value", r.ReplyDelayValue)
 	}
 	return cfg, nil
 }

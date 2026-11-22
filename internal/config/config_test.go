@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // writeConfig writes body to a config file in a temporary directory and
@@ -151,9 +152,9 @@ func TestRoutesDescribeThemselves(t *testing.T) {
 	cfg := mustLoad(t, fullConfig)
 	want := []RouteInfo{
 		{Name: "familia", People: 0, Groups: 1, Keywords: 4, OwnKeywords: 2,
-			DefaultReply: Inherited, ImageAck: Own, DocumentAck: Off, DelayNotice: Inherited},
+			DefaultReply: Inherited, ImageAck: Own, DocumentAck: Off, DelayNotice: Inherited, ReplyDelay: Off},
 		{Name: "personal", People: 2, Groups: 1, Keywords: 3, OwnKeywords: 0,
-			DefaultReply: Inherited, ImageAck: Inherited, DocumentAck: Inherited, DelayNotice: Off},
+			DefaultReply: Inherited, ImageAck: Inherited, DocumentAck: Inherited, DelayNotice: Off, ReplyDelay: Off},
 	}
 	got := cfg.Routes()
 	if len(got) != len(want) {
@@ -233,6 +234,50 @@ func TestTextsAreTrimmed(t *testing.T) {
 	}`)
 	if got, want := textsOf(mustRules(t, cfg, "r")), (texts{"No entendí.", "{size}", "{name}", "Perdón la demora."}); got != want {
 		t.Errorf("texts = %+v, want %+v", got, want)
+	}
+}
+
+// reply_delay is a text with a Go duration, inherited like the other texts:
+// a route leaves it out to take the one in defaults, and "" turns it off.
+func TestReplyDelayIsInheritedLikeTheTexts(t *testing.T) {
+	cfg := mustLoad(t, `{
+		"defaults": {"default_reply": "x", "reply_delay": " 8s "},
+		"routes": {
+			"hereda": {"people": ["5493624000001"]},
+			"propia": {"people": ["5493624000002"], "rules": {"reply_delay": "500ms"}},
+			"apagada": {"people": ["5493624000003"], "rules": {"reply_delay": ""}},
+			"cero": {"people": ["5493624000004"], "rules": {"reply_delay": "0s"}},
+			"tope": {"people": ["5493624000005"], "rules": {"reply_delay": "1m"}}
+		}
+	}`)
+	tests := []struct {
+		route  string
+		want   time.Duration
+		source Source
+	}{
+		{"hereda", 8 * time.Second, Inherited},
+		{"propia", 500 * time.Millisecond, Own},
+		{"apagada", 0, Off},
+		{"cero", 0, Own},
+		{"tope", MaxReplyDelay, Own},
+	}
+	infos := make(map[string]RouteInfo)
+	for _, info := range cfg.Routes() {
+		infos[info.Name] = info
+	}
+	for _, tt := range tests {
+		if got := mustRules(t, cfg, tt.route).ReplyDelay(); got != tt.want {
+			t.Errorf("%s: ReplyDelay() = %v, want %v", tt.route, got, tt.want)
+		}
+		if info := infos[tt.route]; info.ReplyDelay != tt.source || info.ReplyDelayValue != tt.want {
+			t.Errorf("%s: described as reply_delay %s %v, want %s %v", tt.route, info.ReplyDelay, info.ReplyDelayValue, tt.source, tt.want)
+		}
+	}
+
+	// Without the field anywhere, there is no wait.
+	cfg = mustLoad(t, route(`"people": ["5493624000001"], "rules": {"default_reply": "x"}`))
+	if got := mustRules(t, cfg, "r").ReplyDelay(); got != 0 {
+		t.Errorf("without reply_delay: ReplyDelay() = %v, want 0", got)
 	}
 }
 
@@ -337,6 +382,17 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 		{"image placeholder in document_ack", route(`"rules": {"document_ack": "{width}"}`), "routes.r.rules.document_ack: unknown placeholder {width}"},
 		{"misspelled placeholder", `{"defaults": {"image_ack": "{mime}"}}`, "unknown placeholder {mime}"},
 		{"empty placeholder", `{"defaults": {"document_ack": "{}"}}`, "unknown placeholder {}"},
+
+		{"reply_delay without a unit", route(`"rules": {"default_reply": "x", "reply_delay": "8"}`),
+			`routes.r.rules.reply_delay: "8" is not a duration (write it like "8s" or "500ms")`},
+		{"reply_delay in words", `{"defaults": {"reply_delay": "ocho segundos"}}`, `defaults.reply_delay: "ocho segundos" is not a duration`},
+		{"reply_delay as a number", route(`"rules": {"default_reply": "x", "reply_delay": 8}`), "routes.r.rules.reply_delay: must be a text"},
+		{"negative reply_delay", `{"defaults": {"reply_delay": "-1s"}}`, `defaults.reply_delay: "-1s" is negative`},
+		{"reply_delay past the limit", route(`"rules": {"default_reply": "x", "reply_delay": "8m"}`),
+			`routes.r.rules.reply_delay: "8m" is longer than 1m0s, the most allowed`},
+		{"null reply_delay", `{"defaults": {"reply_delay": null}}`, "defaults.reply_delay: null is not allowed"},
+		// The wait is not an answer either.
+		{"route with only a reply_delay", route(`"rules": {"reply_delay": "1s"}`), "nothing to answer with"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

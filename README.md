@@ -6,7 +6,7 @@ Bot de WhatsApp que armé en Go sobre [whatsmeow](https://github.com/tulir/whats
 
 Responde con mensajes fijos que salen de la configuración. Nunca inicia una conversación.
 
-La configuración se organiza en **rutas**. Cada ruta tiene un nombre, los chats que atiende (personas, para los privados con ellas, y grupos) y sus reglas: palabras clave, respuesta por defecto, confirmaciones de archivos y aviso de demora. Así un mismo número atiende chats distintos con comportamientos distintos. Un chat que no está en ninguna ruta no recibe respuesta. Cada chat está en una sola ruta.
+La configuración se organiza en **rutas**. Cada ruta tiene un nombre, los chats que atiende (personas, para los privados con ellas, y grupos) y sus reglas: palabras clave, respuesta por defecto, confirmaciones de archivos, aviso de demora y espera antes de responder. Así un mismo número atiende chats distintos con comportamientos distintos. Un chat que no está en ninguna ruta no recibe respuesta. Cada chat está en una sola ruta.
 
 No responde a mensajes del propio número, a ediciones ni a mensajes que no sean texto, imagen o documento. No marca mensajes como leídos ni muestra "escribiendo". Los mensajes que llegaron mientras el bot estaba desconectado se responden al reconectar, salvo los que la persona mandó hace más de 24 horas (ver "Mensajes pendientes").
 
@@ -129,6 +129,7 @@ sudo systemctl restart bottero
 - `default_reply`: respuesta a un texto que no es una palabra clave, en privado y cuando etiquetan al bot en un grupo. Vacío significa silencio.
 - `image_ack`, `document_ack`: confirmación de una imagen o de un documento (cualquier archivo enviado como documento). Marcadores que el bot completa con los metadatos del mensaje: `{mimetype}` y `{size}` en las dos; `{width}` y `{height}` en `image_ack`; `{name}` y `{pages}` en `document_ack`. Un dato que el mensaje no trae aparece como `?`. Vacía significa que ese tipo no se confirma.
 - `delay_notice`: texto que va antes de una respuesta tardía (15 minutos o más desde que la persona mandó el mensaje), separado por una línea en blanco, en el mismo mensaje. Es fijo: la hora de WhatsApp ya muestra cuánto se demoró. Vacío significa que las respuestas tardías van sin aviso.
+- `reply_delay`: cuánto espera el bot, mostrando "escribiendo", antes de enviar cada respuesta. Se escribe como una duración de Go: `"8s"`, `"500ms"`, `"1m"`. Vacío o `"0s"` significa sin espera. Sirve para probar las señales, porque las respuestas fijas salen al instante. El bot responde de a un mensaje, así que la espera frena a todos los chats, no solo a los de la ruta: por eso el máximo es 1 minuto. Solo espera el intento que arma la respuesta; un reintento sale sin esperar.
 
 En una ruta no va el número de nada que responda solo, como otro bot. Con la respuesta por defecto, el bot contesta cada texto que recibe en privado, y dos contestadores automáticos se responderían sin parar: justo el envío en ráfaga que pone en riesgo el número.
 
@@ -140,14 +141,15 @@ La configuración se rechaza al arrancar, y `check` lo dice, si:
 - un número, un JID de grupo o un nombre de ruta no tiene el formato de arriba (por ejemplo, el `549XXXXXXXXXX` del ejemplo);
 - un chat aparece más de una vez, en la misma ruta o en dos;
 - una plantilla usa un marcador que no corresponde a su tipo;
-- una ruta no tiene nada con qué responder: ni palabras clave, ni respuesta por defecto, ni confirmaciones, contando lo que hereda. El aviso de demora no cuenta.
+- un `reply_delay` no es una duración, es negativo o pasa de 1 minuto;
+- una ruta no tiene nada con qué responder: ni palabras clave, ni respuesta por defecto, ni confirmaciones, contando lo que hereda. El aviso de demora y `reply_delay` no cuentan.
 
 El error dice dónde está, por ejemplo `routes.familia.rules.image_ack: unknown placeholder {mime}`. Una ruta sin chats, o una configuración sin rutas, son válidas: el bot no le responde a nadie de esa ruta, o a nadie.
 
-Al arrancar, y con `check`, el bot escribe una línea por ruta, sin números ni JID: cuántas personas, grupos y palabras clave tiene (`own_keywords` son las que pone la propia ruta) y, para cada texto, si es propio (`own`), heredado (`inherited`) o está apagado (`off`).
+Al arrancar, y con `check`, el bot escribe una línea por ruta, sin números ni JID: cuántas personas, grupos y palabras clave tiene (`own_keywords` son las que pone la propia ruta) y, para cada texto, si es propio (`own`), heredado (`inherited`) o está apagado (`off`). `reply_delay` dice lo mismo de la espera, y `reply_delay_value` cuánto es.
 
 ```
-msg="route loaded" component=bottero route=personal people=1 groups=1 keywords=3 own_keywords=0 default_reply=inherited image_ack=inherited document_ack=inherited delay_notice=off
+msg="route loaded" component=bottero route=personal people=1 groups=1 keywords=3 own_keywords=0 default_reply=inherited image_ack=inherited document_ack=inherited delay_notice=off reply_delay=off reply_delay_value=0s
 ```
 
 ### Emparejar
