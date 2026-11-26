@@ -8,12 +8,13 @@ import (
 )
 
 // Conversation signals tell the person the bot took the message and is
-// answering it: the read receipt, a reaction on the message and "typing".
+// answering it: the read receipt and "typing". A reaction on the message is
+// also an operation, but no message gets one for now (see fixedSignals).
 //
 // They go out only for a message that has a reply to send, in the attempt
-// that builds the reply, between storing it and sending it: read, reaction,
-// online, typing, the route's reply_delay, the reply, and offline once its
-// outcome is recorded. A retry, or a resend after a restart, only sends the
+// that builds the reply, between storing it and sending it: read, reaction
+// (when there is one), online, typing, the route's reply_delay, the reply,
+// and offline once its outcome is recorded. A retry, or a resend after a restart, only sends the
 // stored reply. If the send fails and the bot showed "typing", it clears it
 // ("paused"); without a connection it tries neither that nor going offline.
 // A signal never stops a reply: each one has its own time limit, and one
@@ -24,6 +25,8 @@ import (
 // group. So the bot marks itself online right before it, and offline again
 // after the reply: while a linked device is online, WhatsApp stops sending
 // notifications to the phone, and contacts may see the number "online".
+// Pending: in the homelab, with the bot online and an 8 s reply_delay,
+// "typing" showed for about a second and went away; the cause is not known.
 //
 // In whatsmeow the read receipt, "typing" and online or offline are single
 // frames on the socket that do not wait for the server. The reaction is a
@@ -52,10 +55,11 @@ type shown struct {
 }
 
 // fixedSignals is what every answered message gets for now, in every route.
-// The reaction is an experiment: it marks on the message itself which one
-// the bot took, which in a group neither the read receipt (only the author
-// gets it) nor "typing" (it does not say which message) do.
-var fixedSignals = signals{read: true, reaction: "👀", typing: true}
+// The reaction (👀) was an experiment: tried in the homelab on 21/11/2026, it
+// showed in private chats and in groups, and it was left out of the fixed
+// signals. The operation stays, for other uses such as a reaction as the
+// whole reply or as a mark of how a request went.
+var fixedSignals = signals{read: true, typing: true}
 
 // fixedSignalsFor is the worker's default signalsFor: the same signals for
 // every route.

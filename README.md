@@ -8,7 +8,7 @@ Responde con mensajes fijos que salen de la configuración. Nunca inicia una con
 
 La configuración se organiza en **rutas**. Cada ruta tiene un nombre, los chats que atiende (personas, para los privados con ellas, y grupos) y sus reglas: palabras clave, respuesta por defecto, confirmaciones de archivos, aviso de demora y espera antes de responder. Así un mismo número atiende chats distintos con comportamientos distintos. Un chat que no está en ninguna ruta no recibe respuesta. Cada chat está en una sola ruta.
 
-No responde a mensajes del propio número, a ediciones ni a mensajes que no sean texto, imagen o documento. Antes de cada respuesta marca el mensaje como leído, le reacciona con 👀 y muestra "escribiendo" (ver "Señales de conversación"). Los mensajes que llegaron mientras el bot estaba desconectado se responden al reconectar, salvo los que la persona mandó hace más de 24 horas (ver "Mensajes pendientes").
+No responde a mensajes del propio número, a ediciones ni a mensajes que no sean texto, imagen o documento. Antes de cada respuesta marca el mensaje como leído y muestra "escribiendo" (ver "Señales de conversación"). Los mensajes que llegaron mientras el bot estaba desconectado se responden al reconectar, salvo los que la persona mandó hace más de 24 horas (ver "Mensajes pendientes").
 
 - **Privados:** responde si el número del remitente está en el `people` de una ruta, con las reglas de esa ruta. Si el texto completo coincide con una palabra clave, responde con la suya; si no, con `default_reply`, o se queda en silencio si está vacío. Responde con texto plano, sin citar.
 - **Grupos:** responde solo si el mensaje etiqueta al bot con una mención explícita (`@`) y el grupo está en el `groups` de una ruta. La ruta la decide el grupo: responde a cualquier miembro, esté o no en alguna ruta. Saca del texto las menciones del bot (con su LID y con su número), sin tocar las de otro identificador que empiece con los mismos dígitos, y compara el resto con las palabras clave; si no coincide, responde con `default_reply`, o se queda en silencio si está vacío. La respuesta cita el mensaje que lo etiquetó. Citar un mensaje del bot sin `@` no cuenta como etiqueta.
@@ -30,7 +30,7 @@ whatsmeow entrega los mensajes de a uno: mientras un handler no termina, no proc
 2. Busca la ruta por su nombre en la configuración que tiene cargada. Si ya no existe (se borró o se renombró antes de un reinicio), lo cierra sin responder (`route_missing`), como un chat sin ruta. Si existe, usa sus reglas actuales: un cambio en una palabra clave vale también para un mensaje que estaba esperando.
 3. Decide la respuesta con esas reglas. Si no hay nada que responder, lo cierra (`no_match`).
 4. Arma la respuesta, le fija un id y guarda las dos cosas antes de enviar. Si la persona mandó el mensaje hace 15 minutos o más, la respuesta empieza con el `delay_notice` de la ruta, en el mismo mensaje.
-5. Marca el mensaje como leído, le reacciona, se marca en línea y muestra "escribiendo". Si la ruta tiene `reply_delay`, espera ese tiempo (ver "Señales de conversación").
+5. Marca el mensaje como leído, se marca en línea y muestra "escribiendo". Si la ruta tiene `reply_delay`, espera ese tiempo (ver "Señales de conversación").
 6. Envía. Si el envío sale bien, lo cierra. Después vuelve a desconectado.
 
 Si el proceso muere entre enviar y anotar el resultado, al arrancar el worker reenvía la misma respuesta con el mismo id. Probado el 19/11/2026: el servidor acepta el segundo envío y en el teléfono se ve un solo mensaje, en privado y en grupo (iPhone; Android y WhatsApp Web sin probar). Por la misma razón, un cambio en la configuración no cambia una respuesta que ya está armada (se envía aunque su ruta ya no exista), y el aviso de demora se decide una sola vez: una respuesta que salió a tiempo en el primer intento no lo suma en un reintento.
@@ -52,9 +52,8 @@ El historial que manda el teléfono llega como eventos `HistorySync`, no como me
 Antes de enviar una respuesta, el worker le muestra a la persona que tomó el mensaje y que está respondiendo, en este orden:
 
 1. **Leído.** Marca el mensaje como leído. En privado, la persona ve los tildes azules si las confirmaciones de lectura están prendidas en los dos teléfonos, el del número dedicado y el suyo: WhatsApp lo hace recíproco, y si el número dedicado las tiene apagadas whatsmeow marca el mensaje leído solo en los dispositivos propios. En un grupo, la lectura le llega solo al autor del mensaje.
-2. **Reacción.** Reacciona con 👀 al mensaje, y la reacción queda puesta después de responder. Es un experimento: en un grupo marca sobre el mensaje cuál tomó el bot, cosa que no hacen ni la lectura ni "escribiendo", y WhatsApp le puede notificar la reacción a la persona aunque no tenga el chat abierto. Con una respuesta rápida, eso son dos notificaciones por mensaje.
-3. **En línea.** Se marca en línea: sin eso, en las pruebas "escribiendo" no apareció (ver abajo).
-4. **Escribiendo.** Muestra "escribiendo" en el chat. El mensaje de la respuesta lo borra.
+2. **En línea.** Se marca en línea: sin eso, en las pruebas "escribiendo" no apareció (ver abajo).
+3. **Escribiendo.** Muestra "escribiendo" en el chat. El mensaje de la respuesta lo borra.
 
 Después espera el `reply_delay` de la ruta, si tiene, y envía. Cuando queda anotado el resultado del envío, vuelve a desconectado.
 
@@ -64,9 +63,13 @@ Después espera el `reply_delay` de la ruta, si tiene, y envía. Cuando queda an
 - Una señal nunca frena una respuesta: cada una tiene un tope de 10 s, y la que falla queda en el registro y la respuesta sale igual.
 - Las señales son las mismas para todas las rutas; no se configuran. En el código, cada señal es una operación del worker y una sola función elige cuáles van para cada mensaje.
 
+**Reacción.** También es una operación del worker, pero ningún mensaje la recibe. Se probó como experimento el 21/11/2026: un 👀 sobre el mensaje, antes de "en línea", que se veía en privado y en grupo. En un grupo marca sobre el mensaje cuál tomó el bot, cosa que no hacen ni la lectura (le llega solo al autor) ni "escribiendo" (no dice a qué mensaje responde). WhatsApp también le puede notificar la reacción a la persona, así que con una respuesta rápida eran dos notificaciones por mensaje. Quedó afuera de las señales fijas; la operación sigue para otros usos, como una reacción que sea la respuesta entera o que marque cómo terminó un pedido.
+
 **En línea solo durante cada respuesta.** whatsmeow no exige estar en línea para mandar "escribiendo", pero el servidor no lo muestra: en el homelab (21/11/2026), sin marcarse en línea, no apareció ni en privado ni en un grupo. Mientras un dispositivo vinculado está en línea, WhatsApp deja de mandar notificaciones al teléfono, y los contactos que pueden ver la presencia del número lo ven "en línea". Por eso el bot está en línea solo desde antes del "escribiendo" hasta que anota el resultado del envío. Para marcarse en línea, la sesión necesita el nombre de perfil del número, que llega en la sincronización inicial con el teléfono; si falta, la señal `online` falla con `can't send presence without PushName set`.
 
 En el commit fijado de whatsmeow, la lectura, "escribiendo" y en línea son un solo frame en el socket: no toman el candado de los envíos ni esperan respuesta del servidor. La primera lectura después de arrancar consulta además la configuración de privacidad del número. La reacción, en cambio, es un mensaje completo: toma el candado, se cifra también para el teléfono dedicado y espera la confirmación del servidor, como una respuesta.
+
+**Pendiente: "escribiendo" dura un segundo.** En el homelab, con el bot en línea y un `reply_delay` de 8 s, "escribiendo" apareció y se apagó al segundo. No es el vencimiento de unos 10 s que describen otras bibliotecas, y la causa no está identificada. Con respuestas fijas no se nota, porque salen al instante; importa cuando la respuesta tarde de verdad.
 
 ## Puesta en marcha
 
@@ -324,18 +327,18 @@ Con `msg=state` aparecen dos líneas más: `outcome=pruned` cuando se borran mar
 
 ### Señales (`component=responder`, `msg=signal`)
 
-Cada señal enviada o fallida deja una línea, con el `id`, el `chat` y la `route` del mensaje. Un mensaje respondido sin problemas deja cinco: `read`, `reaction`, `online`, `typing` y, después de la línea de la respuesta, `offline`.
+Cada señal enviada o fallida deja una línea, con el `id`, el `chat` y la `route` del mensaje. Un mensaje respondido sin problemas deja cuatro: `read`, `online`, `typing` y, después de la línea de la respuesta, `offline`.
 
 | Campo | Qué es |
 |---|---|
 | `outcome` | `sent` si salió; `failed` si no, con nivel WARN y el error en `err`. |
-| `signal` | `read`, `reaction`, `online`, `typing`, `paused` (borra el "escribiendo" después de un envío fallido) u `offline`. |
+| `signal` | `read`, `online`, `typing`, `paused` (borra el "escribiendo" después de un envío fallido) u `offline`; `reaction` si se vuelve a usar. |
 | `took` | Cuánto tardó la señal. Como el bot responde de a un mensaje, es lo que la señal le suma a la respuesta. |
 | `emoji`, `reaction_id` | Solo en `reaction`: el emoji y el id del mensaje de la reacción. |
 
 ```
 msg=signal component=responder outcome=sent signal=read id=3A... chat=...@lid route=personal took=1.2ms
-msg=signal component=responder outcome=sent signal=reaction id=3A... chat=...@lid route=personal emoji=👀 reaction_id=3EB0... took=310ms
+msg=signal component=responder outcome=sent signal=typing id=3A... chat=...@lid route=personal took=210µs
 ```
 
 ### Campos de un mensaje (`type=Message`)
