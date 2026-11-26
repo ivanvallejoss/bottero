@@ -25,8 +25,9 @@ import (
 // group. So the bot marks itself online right before it, and offline again
 // after the reply: while a linked device is online, WhatsApp stops sending
 // notifications to the phone, and contacts may see the number "online".
-// Pending: in the homelab, with the bot online and an 8 s reply_delay,
-// "typing" showed for about a second and went away; the cause is not known.
+// Seen from WhatsApp Web, "typing" stays for the whole wait (8 s in the
+// homelab, 26/11/2026); how long it lasts in a long wait without sending it
+// again is not measured.
 //
 // In whatsmeow the read receipt, "typing" and online or offline are single
 // frames on the socket that do not wait for the server. The reaction is a
