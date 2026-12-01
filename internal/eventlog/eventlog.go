@@ -64,6 +64,7 @@ func (l *Logger) Handle(rawEvt any) {
 			"sender_alt", jid(evt.SenderAlt),
 			"receipt_type", receiptType(evt.Type),
 			"message_count", len(evt.MessageIDs),
+			"message_ids", messageIDs(evt.MessageIDs),
 			"msg_time", evt.Timestamp,
 		)
 
@@ -351,6 +352,16 @@ func contextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 	default:
 		return nil
 	}
+}
+
+// messageIDs joins the ids a receipt confirms, so a receipt for a message
+// the bot sent can be found by the id the decision log gives it.
+func messageIDs(ids []types.MessageID) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = string(id)
+	}
+	return strings.Join(parts, ",")
 }
 
 func receiptType(t types.ReceiptType) string {

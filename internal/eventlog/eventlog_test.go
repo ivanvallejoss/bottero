@@ -1,11 +1,16 @@
 package eventlog
 
 import (
+	"bytes"
+	"log/slog"
+	"strings"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 )
 
 // The bot's identities as whatsmeow stores them: both carry the device number
@@ -82,5 +87,25 @@ func TestText(t *testing.T) {
 				t.Errorf("Text() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// A receipt line says which messages it confirms, so a receipt for a reply
+// or an own send can be found by its id.
+func TestReceiptsNameTheirMessages(t *testing.T) {
+	var out bytes.Buffer
+	l := New(slog.New(slog.NewTextHandler(&out, nil)), botDevice(), nil)
+	chat := types.NewJID("5493624000001", types.DefaultUserServer)
+	l.Handle(&events.Receipt{
+		MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+		MessageIDs:    []types.MessageID{"3EB0AAAA", "3EB0BBBB"},
+		Timestamp:     time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC),
+		Type:          types.ReceiptTypeRead,
+	})
+	line := out.String()
+	for _, want := range []string{"type=Receipt", "receipt_type=read", "message_count=2", "message_ids=3EB0AAAA,3EB0BBBB"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("no %q in %s", want, line)
+		}
 	}
 }
