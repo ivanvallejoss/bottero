@@ -74,7 +74,7 @@ func (in *inbox) handle(rawEvt any) (handled bool) {
 	}
 
 	info := evt.Info
-	base := []any{"id", info.ID, "chat", info.Chat.String()}
+	base := []any{"kind", string(state.Reply), "id", info.ID, "chat", info.Chat.String()}
 	var media []any
 
 	// whatsmeow counts a panic in a handler as success and confirms the

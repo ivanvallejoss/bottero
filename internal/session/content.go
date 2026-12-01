@@ -115,12 +115,48 @@ type builtReply struct {
 	Default bool   `json:"default,omitempty"`
 	// DelayNotice is true when the reply starts with the delay notice.
 	DelayNotice bool `json:"delay_notice,omitempty"`
+	// LateMark is true when an own send starts with the time of its
+	// request, because it goes out late.
+	LateMark bool `json:"late_mark,omitempty"`
 	// Delay is the route's reply_delay. It is not stored: only the attempt
 	// that builds the reply waits; a retry sends at once.
 	Delay time.Duration `json:"-"`
 }
 
+// attrs returns the attributes of the decision log once the message is
+// sent, by its outcome: the keyword and whether it was the default reply for
+// a reply to a text, the delay notice for a reply, the late mark for an own
+// send.
+func (b builtReply) attrs() []any {
+	switch b.Outcome {
+	case "replied":
+		return []any{"keyword", b.Keyword, "default_reply", b.Default, "delay_notice", b.DelayNotice}
+	case "sent":
+		return []any{"late_mark", b.LateMark}
+	default:
+		return []any{"delay_notice", b.DelayNotice}
+	}
+}
+
+// savedOwn is what the worker needs to send a message on its own
+// initiative: the text the request brought and the name of its destination,
+// for the log. The chat is already resolved: it is the message's chat in the
+// state database. It is erased when the message closes, like the content of
+// a reply.
+type savedOwn struct {
+	Destination string `json:"destination"`
+	Text        string `json:"text"`
+}
+
 func encode(v any) ([]byte, error) { return json.Marshal(v) }
+
+func decodeOwn(data []byte) (savedOwn, error) {
+	var o savedOwn
+	if err := json.Unmarshal(data, &o); err != nil {
+		return savedOwn{}, fmt.Errorf("decode own send: %w", err)
+	}
+	return o, nil
+}
 
 func decodeSaved(data []byte) (savedMessage, error) {
 	var s savedMessage

@@ -59,9 +59,12 @@ type sender interface {
 
 var _ sender = (*whatsmeow.Client)(nil)
 
-// worker answers the messages the inbox saved, one at a time and in the
-// order they arrived within each chat. It is the only part of the bot that
-// sends: the replies and the conversation signals (see signals.go).
+// worker sends the messages saved in the state database, one at a time:
+// the replies to the messages the inbox saved, and the messages the bot
+// sends on its own initiative (see own.go). It keeps the order in which they
+// arrived within each chat, for each kind on its own. It is the only part of
+// the bot that sends: replies, own sends and the conversation signals (see
+// signals.go).
 type worker struct {
 	store     *state.Store
 	responder *responder.Responder
@@ -76,6 +79,9 @@ type worker struct {
 	signalsFor func(route string) signals
 	// wait waits the reply_delay before a reply, or until ctx ends.
 	wait func(ctx context.Context, d time.Duration)
+	// loc is the time zone of the request time an own send that goes out
+	// late starts with: the machine's.
+	loc *time.Location
 }
 
 func newWorker(st *state.Store, resp *responder.Responder, client sender, logger *slog.Logger) *worker {
@@ -88,6 +94,7 @@ func newWorker(st *state.Store, resp *responder.Responder, client sender, logger
 		wake:       make(chan struct{}, 1),
 		signalsFor: fixedSignalsFor,
 		wait:       waitFor,
+		loc:        time.Local,
 	}
 }
 
@@ -199,14 +206,22 @@ func (w *worker) pass(ctx context.Context) time.Time {
 	return at
 }
 
-// attend takes one message through to its outcome, or to its next attempt.
-// The writes to the state database, and the send itself, do not stop when
-// ctx ends: a message is never left halfway. The conversation signals and
-// the reply_delay do stop: at shutdown the reply goes out without what is
-// left of them.
+// attend takes one message through to its outcome, or to its next attempt:
+// a reply or an own send. The writes to the state database, and the send
+// itself, do not stop when ctx ends: a message is never left halfway.
 func (w *worker) attend(ctx context.Context, job state.Job) result {
+	if job.Kind == state.Own {
+		return w.attendOwn(ctx, job)
+	}
+	return w.attendReply(ctx, job)
+}
+
+// attendReply answers a received message. The conversation signals and the
+// reply_delay stop when ctx ends: at shutdown the reply goes out without
+// what is left of them.
+func (w *worker) attendReply(ctx context.Context, job state.Job) result {
 	db := context.WithoutCancel(ctx)
-	base := []any{"id", job.MessageID, "chat", job.Chat}
+	base := []any{"kind", string(state.Reply), "id", job.MessageID, "chat", job.Chat}
 
 	saved, err := decodeSaved(job.Content)
 	if err != nil {
@@ -267,7 +282,18 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 			}
 		}()
 	}
+	return w.deliver(ctx, job, chat, out, built, base, how, &signs)
+}
 
+// deliver sends a built message, a reply or an own send, with the id fixed
+// before the first attempt, and records how it went: closed with built's
+// outcome when it goes out; waiting as it was, without counting the attempt,
+// when there is no connection; waiting for a retry; or closed as failed.
+// signs is what the conversation signals showed, nothing for an own send: if
+// the send fails, "typing" is taken back, and without a connection going
+// offline is left out.
+func (w *worker) deliver(ctx context.Context, job state.Job, chat types.JID, out *waE2E.Message, built builtReply, base, how []any, signs *shown) result {
+	db := context.WithoutCancel(ctx)
 	sendCtx, cancel := context.WithTimeout(db, sendTimeout)
 	start := time.Now()
 	resp, err := w.client.SendMessage(sendCtx, chat, out, whatsmeow.SendRequestExtra{ID: job.ReplyID})
@@ -276,18 +302,15 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 	attempt := job.Attempts + 1
 
 	if err == nil {
-		attrs := []any{"delay_notice", built.DelayNotice, "reply_id", resp.ID, "attempt", attempt,
-			"waited", w.now().Sub(job.Received).Round(time.Millisecond).String(), "send_took", sendTook}
-		if built.Outcome == "replied" {
-			attrs = append([]any{"keyword", built.Keyword, "default_reply", built.Default}, attrs...)
-		}
+		attrs := concat(built.attrs(), replyIDOf(job.Kind, resp.ID), []any{"attempt", attempt,
+			"waited", w.now().Sub(job.Received).Round(time.Millisecond).String(), "send_took", sendTook})
 		return w.finish(db, job, built.Outcome, base, how, attrs)
 	}
 
-	failure := []any{"reply_id", job.ReplyID, "attempt", attempt, "err", err}
+	failure := concat(replyIDOf(job.Kind, types.MessageID(job.ReplyID)), []any{"attempt", attempt, "err", err})
 	class := classify(err)
 	if class == notConnected {
-		w.log.Warn("decision", concat([]any{"outcome", "send_deferred"}, base, []any{"reply_id", job.ReplyID, "err", err})...)
+		w.log.Warn("decision", concat([]any{"outcome", "send_deferred"}, base, replyIDOf(job.Kind, types.MessageID(job.ReplyID)), []any{"err", err})...)
 		signs.online = false
 		return noConnection
 	}
@@ -307,6 +330,16 @@ func (w *worker) attend(ctx context.Context, job state.Job) result {
 	}
 	w.log.Warn("decision", concat([]any{"outcome", "retry"}, base, failure, []any{"next_attempt", next.Format(time.RFC3339)})...)
 	return attended
+}
+
+// replyIDOf is the reply_id attribute of the decision log: the id of a
+// reply, which is not the id of the message it answers. An own send has
+// only one id, the message's.
+func replyIDOf(kind state.Kind, id types.MessageID) []any {
+	if kind == state.Own {
+		return nil
+	}
+	return []any{"reply_id", id}
 }
 
 // unusableError is a stored message or reply that cannot be decoded or
@@ -377,7 +410,7 @@ func (w *worker) prepare(db context.Context, job *state.Job, saved savedMessage)
 // decision.
 func (w *worker) finish(db context.Context, job state.Job, outcome string, attrs ...[]any) result {
 	if err := w.store.Finish(db, job.Seq, outcome, w.now()); err != nil {
-		w.log.Error("decision", "outcome", "state_error", "id", job.MessageID, "chat", job.Chat, "err", err)
+		w.log.Error("decision", "outcome", "state_error", "kind", string(job.Kind), "id", job.MessageID, "chat", job.Chat, "err", err)
 		return stateFailed
 	}
 	line := concat(append([][]any{{"outcome", outcome}}, attrs...)...)

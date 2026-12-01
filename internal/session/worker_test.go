@@ -324,7 +324,7 @@ func TestWorkerKeepsTheOrderOfEachChat(t *testing.T) {
 		t.Errorf("send order = %v, want %v", order, want)
 	}
 	log := h.log.String()
-	first, second := strings.Index(log, "outcome=replied id=A1 "), strings.Index(log, "outcome=replied id=A2 ")
+	first, second := strings.Index(log, "outcome=replied kind=reply id=A1 "), strings.Index(log, "outcome=replied kind=reply id=A2 ")
 	if first < 0 || second < 0 || first > second {
 		t.Errorf("A1 and A2 not replied in order:\n%s", log)
 	}
