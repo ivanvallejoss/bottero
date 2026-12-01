@@ -181,6 +181,173 @@ func TestMigrateAnsweredTable(t *testing.T) {
 	wantNone(t, s, t0.Add(time.Hour))
 }
 
+// A database of schema version 1 has no kinds: its messages, open or
+// closed, become replies, and the index of open messages is the one per kind.
+func TestMigrateToKinds(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	old, err := sql.Open("sqlite", dsn(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := old.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateToMessages(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO messages (chat, message_id, state, sent_at, received_at, next_attempt_at, content)
+		 VALUES ('a@lid', 'OPEN', 'pending', 1, 1, 1, 'ping')`,
+		`INSERT INTO messages (chat, message_id, state, sent_at, received_at, next_attempt_at, outcome, closed_at)
+		 VALUES ('a@lid', 'DONE', 'closed', 1, 1, 1, 'replied', 1)`,
+		`PRAGMA user_version = 1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	old.Close()
+
+	s := openStore(t, dir)
+	var replies int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE kind = 'reply'`).Scan(&replies); err != nil {
+		t.Fatal(err)
+	}
+	if replies != 2 {
+		t.Errorf("%d messages are replies after the migration, want 2", replies)
+	}
+	if j := mustNext(t, s, t0); j.MessageID != "OPEN" || j.Kind != Reply {
+		t.Errorf("Next after the migration = %s of kind %q, want OPEN, a reply", j.MessageID, j.Kind)
+	}
+	if saved, _ := s.Save(ctx, incoming("a@lid", "DONE", t0, "ping")); saved {
+		t.Error("a message closed before the migration was saved again")
+	}
+
+	var columns []string
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM pragma_index_info('messages_open') ORDER BY seqno`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		columns = append(columns, name)
+	}
+	if fmt.Sprint(columns) != "[kind chat seq]" {
+		t.Errorf("messages_open indexes %v, want [kind chat seq]", columns)
+	}
+}
+
+func TestSaveOwn(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	ctx := context.Background()
+	own := OwnSend{Chat: "5491100000000@s.whatsapp.net", ID: "3EB0OWN1", Requested: t0, Content: []byte("caido")}
+	if err := s.SaveOwn(ctx, own); err != nil {
+		t.Fatal(err)
+	}
+
+	j := mustNext(t, s, t0)
+	if j.Kind != Own || j.Chat != own.Chat || j.MessageID != "3EB0OWN1" || string(j.Content) != "caido" || j.Sending() {
+		t.Errorf("Next = %+v", j)
+	}
+	if !j.Sent.Equal(t0) || !j.Received.Equal(t0) {
+		t.Errorf("sent %v and received %v, want both at the request, %v", j.Sent, j.Received, t0)
+	}
+	// Not due before it was requested.
+	wantNone(t, s, t0.Add(-time.Second))
+
+	// It goes through the same states as a reply.
+	if err := s.MarkSending(ctx, j.Seq, j.MessageID, []byte("built")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j.Seq, "sent", t0); err != nil {
+		t.Fatal(err)
+	}
+	wantNone(t, s, t0)
+
+	// The id is new every time: one that is already in the chat is a bug.
+	if err := s.SaveOwn(ctx, own); err == nil {
+		t.Error("SaveOwn accepted an id already in the chat")
+	}
+}
+
+// Replies and own sends to the same chat keep their order each on their own:
+// one waiting for a retry holds back the later ones of its kind, not those
+// of the other.
+func TestNextKeepsTheOrderOfEachKind(t *testing.T) {
+	s := openStore(t, t.TempDir())
+	ctx := context.Background()
+	const chat = "120363000000000001@g.us"
+	mustSave(t, s, incoming(chat, "R1", t0, ""))
+	if err := s.SaveOwn(ctx, OwnSend{Chat: chat, ID: "O1", Requested: t0.Add(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	mustSave(t, s, incoming(chat, "R2", t0.Add(2*time.Second), ""))
+	if err := s.SaveOwn(ctx, OwnSend{Chat: chat, ID: "O2", Requested: t0.Add(3 * time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	now := t0.Add(4 * time.Second)
+	retryAt := now.Add(time.Minute)
+
+	// R1 waits for a retry: O1 goes ahead, R2 waits behind R1.
+	r1 := mustNext(t, s, now)
+	if r1.MessageID != "R1" || r1.Kind != Reply {
+		t.Fatalf("first Next = %s (%s), want R1", r1.MessageID, r1.Kind)
+	}
+	if err := s.Retry(ctx, r1.Seq, 1, retryAt); err != nil {
+		t.Fatal(err)
+	}
+	o1 := mustNext(t, s, now)
+	if o1.MessageID != "O1" || o1.Kind != Own {
+		t.Fatalf("Next while R1 waits = %s (%s), want O1", o1.MessageID, o1.Kind)
+	}
+
+	// O1 waits too: O2 waits behind it, and nothing else is due.
+	if err := s.Retry(ctx, o1.Seq, 1, retryAt.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	wantNone(t, s, now)
+	if at, ok, err := s.NextAttempt(ctx); err != nil || !ok || !at.Equal(retryAt) {
+		t.Fatalf("NextAttempt = %v, %v, %v; want %v", at, ok, err, retryAt)
+	}
+
+	// R1 closes: R2 goes, O2 still waits for O1.
+	if r1 = mustNext(t, s, retryAt); r1.MessageID != "R1" {
+		t.Fatalf("Next at the retry = %s, want R1", r1.MessageID)
+	}
+	if err := s.Finish(ctx, r1.Seq, "replied", retryAt); err != nil {
+		t.Fatal(err)
+	}
+	r2 := mustNext(t, s, retryAt)
+	if r2.MessageID != "R2" {
+		t.Fatalf("Next after R1 closed = %s, want R2", r2.MessageID)
+	}
+	if err := s.Finish(ctx, r2.Seq, "replied", retryAt); err != nil {
+		t.Fatal(err)
+	}
+	wantNone(t, s, retryAt)
+
+	// O1 closes: then O2.
+	later := retryAt.Add(time.Second)
+	if o1 = mustNext(t, s, later); o1.MessageID != "O1" {
+		t.Fatalf("Next at O1's retry = %s, want O1", o1.MessageID)
+	}
+	if err := s.Finish(ctx, o1.Seq, "sent", later); err != nil {
+		t.Fatal(err)
+	}
+	if o2 := mustNext(t, s, later); o2.MessageID != "O2" {
+		t.Fatalf("Next after O1 closed = %s, want O2", o2.MessageID)
+	}
+}
+
 func TestSaveRecognizesRepeatedDeliveries(t *testing.T) {
 	s := openStore(t, t.TempDir())
 	ctx := context.Background()
@@ -393,7 +560,7 @@ func TestNoContentLeftInFiles(t *testing.T) {
 
 	const textMark, replyMark = "texto-que-tiene-que-desaparecer", "respuesta-que-tiene-que-desaparecer"
 	// One small message, and one larger than a page, whose content goes to
-	// overflow pages that are freed when it is erased.
+	// overflow pages that are freed when it is erased; then an own send.
 	small := incoming("a@lid", "SMALL", t0, textMark)
 	large := incoming("b@lid", "LARGE", t0, strings.Repeat(textMark+" ", 600))
 	for _, in := range []Incoming{small, large} {
@@ -405,6 +572,17 @@ func TestNoContentLeftInFiles(t *testing.T) {
 		if err := s.Finish(ctx, j.Seq, "replied", t0); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// An own send is erased the same way.
+	if err := s.SaveOwn(ctx, OwnSend{Chat: "c@s.whatsapp.net", ID: "OWN", Requested: t0, Content: []byte(textMark)}); err != nil {
+		t.Fatal(err)
+	}
+	j := mustNext(t, s, t0)
+	if err := s.MarkSending(ctx, j.Seq, j.MessageID, []byte(replyMark)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j.Seq, "sent", t0); err != nil {
+		t.Fatal(err)
 	}
 
 	// Before the checkpoint, the WAL still has the content. This is what the

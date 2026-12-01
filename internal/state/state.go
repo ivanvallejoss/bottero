@@ -1,7 +1,17 @@
-// Package state keeps the messages the bot has to answer, from the moment
-// the event handler receives them until the reply is sent or given up, and a
-// short record of the ones already attended so a repeated delivery is not
-// answered twice.
+// Package state keeps the messages the bot has to send, from the moment they
+// are saved until they are sent or given up, and a short record of the ones
+// already attended so a repeated delivery is not answered twice.
+//
+// A message is of one of two kinds:
+//
+//   - reply: a message the event handler received and the bot answers.
+//   - own: a message the bot sends on its own initiative, because a
+//     connector asked for it. It has no received message: its id is the one
+//     it goes out with, fixed when it is saved.
+//
+// Each kind keeps the order of each chat on its own: a message waits for the
+// earlier open messages of its chat and its kind, not for those of the other
+// kind.
 //
 // A message goes through three states:
 //
@@ -44,6 +54,16 @@ type Store struct {
 	db *sql.DB
 }
 
+// Kind is the kind of a message: a reply or an own send.
+type Kind string
+
+const (
+	// Reply is a received message the bot answers.
+	Reply Kind = "reply"
+	// Own is a message the bot sends on its own initiative.
+	Own Kind = "own"
+)
+
 // Incoming is a message the handler saves.
 type Incoming struct {
 	Chat      string
@@ -56,13 +76,30 @@ type Incoming struct {
 	Content []byte
 }
 
+// OwnSend is a message the bot sends on its own initiative, as a connector
+// saves it.
+type OwnSend struct {
+	Chat string
+	// ID is the id the message goes out with, fixed here, before the first
+	// attempt.
+	ID string
+	// Requested is when the connector asked for it. The first attempt is due
+	// then, and the message expires and is late counting from it.
+	Requested time.Time
+	// Content is what the worker needs to send it.
+	Content []byte
+}
+
 // Job is an open message, as the worker takes it.
 type Job struct {
 	Seq       int64
+	Kind      Kind
 	Chat      string
 	MessageID string
-	Sent      time.Time
-	Received  time.Time
+	// Sent is when the person sent the message, for a reply; when the
+	// connector asked for it, for an own send.
+	Sent     time.Time
+	Received time.Time
 	// Attempts counts the failed sends so far.
 	Attempts int
 	Content  []byte
@@ -125,6 +162,7 @@ func (s *Store) Close() error {
 // PRAGMA user_version; a database from before this package has version 0.
 var migrations = []func(ctx context.Context, tx *sql.Tx) error{
 	migrateToMessages,
+	migrateToKinds,
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
@@ -207,14 +245,26 @@ FROM (SELECT chat, message_id, coalesce(CAST(strftime('%s', answered_at) AS INTE
 	return err
 }
 
+// migrateToKinds adds the kind of each message. The messages already there
+// are replies. The index of open messages becomes one per kind and chat, the
+// way Next keeps the order.
+func migrateToKinds(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'reply' CHECK (kind IN ('reply', 'own'));
+DROP INDEX messages_open;
+CREATE INDEX messages_open ON messages (kind, chat, seq) WHERE state <> 'closed';
+`)
+	return err
+}
+
 // Save stores a received message as pending. It returns false if the
 // message (same chat and id) is already there, pending, sending or closed:
 // a repeated delivery. A single statement does the check and the insert, so
 // two deliveries of the same message at once cannot both save it.
 func (s *Store) Save(ctx context.Context, in Incoming) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
-INSERT INTO messages (chat, message_id, state, sent_at, received_at, next_attempt_at, content)
-VALUES (?, ?, 'pending', ?, ?, ?, ?)
+INSERT INTO messages (kind, chat, message_id, state, sent_at, received_at, next_attempt_at, content)
+VALUES ('reply', ?, ?, 'pending', ?, ?, ?, ?)
 ON CONFLICT (chat, message_id) DO NOTHING`,
 		in.Chat, in.MessageID, in.Sent.UnixMilli(), in.Received.UnixMilli(), in.Received.UnixMilli(), in.Content)
 	if err != nil {
@@ -227,32 +277,50 @@ ON CONFLICT (chat, message_id) DO NOTHING`,
 	return n == 1, nil
 }
 
-// headOfChat keeps, among the open messages, the oldest of each chat: a later
-// message waits until the earlier ones of its chat are closed.
+// SaveOwn stores a message the bot sends on its own initiative as pending.
+// Its id is new, so there is nothing to recognize: a request repeated is
+// another message. An id already in the chat is an error.
+func (s *Store) SaveOwn(ctx context.Context, own OwnSend) error {
+	at := own.Requested.UnixMilli()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO messages (kind, chat, message_id, state, sent_at, received_at, next_attempt_at, content)
+VALUES ('own', ?, ?, 'pending', ?, ?, ?, ?)`,
+		own.Chat, own.ID, at, at, at, own.Content); err != nil {
+		return fmt.Errorf("save own send %s: %w", own.ID, err)
+	}
+	return nil
+}
+
+// headOfChat keeps, among the open messages, the oldest of each chat and
+// kind: a later message waits until the earlier ones of its chat and its
+// kind are closed. A reply and an own send to the same chat do not wait for
+// each other.
 const headOfChat = `state <> 'closed' AND NOT EXISTS (
-	SELECT 1 FROM messages o WHERE o.chat = m.chat AND o.state <> 'closed' AND o.seq < m.seq)`
+	SELECT 1 FROM messages o WHERE o.kind = m.kind AND o.chat = m.chat AND o.state <> 'closed' AND o.seq < m.seq)`
 
 // Next returns the oldest open message that is the first of its chat and
-// whose next attempt is due at now. It returns false if there is none.
+// kind and whose next attempt is due at now. It returns false if there is none.
 func (s *Store) Next(ctx context.Context, now time.Time) (Job, bool, error) {
 	var (
 		j                  Job
+		kind               string
 		sent, received     int64
 		replyID            sql.NullString
 		content, replyBody []byte
 	)
 	err := s.db.QueryRowContext(ctx, `
-SELECT seq, chat, message_id, sent_at, received_at, attempts, content, reply_id, reply
+SELECT seq, kind, chat, message_id, sent_at, received_at, attempts, content, reply_id, reply
 FROM messages m
 WHERE `+headOfChat+` AND next_attempt_at <= ?
 ORDER BY seq
-LIMIT 1`, now.UnixMilli()).Scan(&j.Seq, &j.Chat, &j.MessageID, &sent, &received, &j.Attempts, &content, &replyID, &replyBody)
+LIMIT 1`, now.UnixMilli()).Scan(&j.Seq, &kind, &j.Chat, &j.MessageID, &sent, &received, &j.Attempts, &content, &replyID, &replyBody)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
 	}
 	if err != nil {
 		return Job{}, false, fmt.Errorf("next message: %w", err)
 	}
+	j.Kind = Kind(kind)
 	j.Sent = time.UnixMilli(sent)
 	j.Received = time.UnixMilli(received)
 	j.Content = content
