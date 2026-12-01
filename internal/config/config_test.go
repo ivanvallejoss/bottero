@@ -319,7 +319,7 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 
 		// The previous layout fails at its first field.
 		{"previous layout", `{"keywords": {"ping": "pong"}, "allowed_people": ["5493624000001"]}`,
-			`the configuration: unknown field "keywords" (allowed: defaults, routes)`},
+			`the configuration: unknown field "keywords" (allowed: connector, defaults, destinations, routes)`},
 		{"unknown field in a route", route(`"peple": ["5493624000001"]`), `routes.r: unknown field "peple" (allowed: groups, people, rules)`},
 		{"unknown field in the rules", route(`"rules": {"keyword": {}}`), `routes.r.rules: unknown field "keyword"`},
 		{"unknown field in defaults", `{"defaults": {"delay": "x"}}`, `defaults: unknown field "delay"`},
@@ -393,6 +393,35 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 		{"null reply_delay", `{"defaults": {"reply_delay": null}}`, "defaults.reply_delay: null is not allowed"},
 		// The wait is not an answer either.
 		{"route with only a reply_delay", route(`"rules": {"reply_delay": "1s"}`), "nothing to answer with"},
+
+		{"destinations as a list", `{"destinations": ["5493624000001"]}`, "destinations: must be an object"},
+		{"destination as a number", `{"destinations": {"ivan": 5493624000001}}`, "destinations.ivan: must be a text"},
+		{"null destination", `{"destinations": {"ivan": null}}`, "destinations.ivan: null is not allowed"},
+		{"destination repeated", `{"destinations": {"ivan": "5493624000001", "ivan": "5493624000002"}}`, `destinations: "ivan" is repeated`},
+		{"destination name with upper case", `{"destinations": {"Alertas": "5493624000001"}}`, `destinations: "Alertas" is not a valid destination name`},
+		{"example phone in a destination", `{"destinations": {"ivan": "549XXXXXXXXXX"}}`,
+			`destinations.ivan: "549XXXXXXXXXX" is neither a phone number (digits only, international format, e.g. 549...) nor a group JID (...@g.us)`},
+		{"empty destination", `{"destinations": {"ivan": ""}}`, "is neither a phone number"},
+		{"phone with plus sign in a destination", `{"destinations": {"ivan": "+5493624000001"}}`, "is neither a phone number"},
+		{"private JID as a destination", `{"destinations": {"ivan": "5493624000001@s.whatsapp.net"}}`, "is neither a phone number"},
+		{"LID as a destination", `{"destinations": {"ivan": "123456789012345@lid"}}`, "is neither a phone number"},
+
+		{"null connector", `{"connector": null}`, "connector: null is not allowed"},
+		{"connector as a text", `{"connector": "127.0.0.1:8095"}`, "connector: must be an object"},
+		{"unknown field in the connector", `{"connector": {"listen": "127.0.0.1:8095", "token": "x"}}`, `connector: unknown field "token" (allowed: listen)`},
+		{"connector without listen", `{"connector": {}}`, `connector.listen: missing (write it like "127.0.0.1:8095", or leave the connector out to turn it off)`},
+		{"empty listen", `{"connector": {"listen": ""}}`, "connector.listen: missing"},
+		{"listen as a number", `{"connector": {"listen": 8095}}`, "connector.listen: must be a text"},
+		{"listen without a port", `{"connector": {"listen": "127.0.0.1"}}`, `connector.listen: "127.0.0.1" is not an address with a port`},
+		{"listen on every interface", `{"connector": {"listen": "0.0.0.0:8095"}}`,
+			`connector.listen: "0.0.0.0:8095" is not a loopback address: the connector listens only on this machine`},
+		{"listen without a host", `{"connector": {"listen": ":8095"}}`, "is not a loopback address"},
+		{"listen on the tailnet", `{"connector": {"listen": "100.64.0.10:8095"}}`, "is not a loopback address"},
+		{"listen on a LAN address", `{"connector": {"listen": "192.168.88.10:8095"}}`, "is not a loopback address"},
+		{"listen on localhost", `{"connector": {"listen": "localhost:8095"}}`, "(write the IP, like 127.0.0.1 or ::1)"},
+		{"port zero", `{"connector": {"listen": "127.0.0.1:0"}}`, `connector.listen: "127.0.0.1:0" has no valid port (1 to 65535)`},
+		{"port past the range", `{"connector": {"listen": "127.0.0.1:70000"}}`, "has no valid port"},
+		{"port by name", `{"connector": {"listen": "127.0.0.1:http"}}`, "has no valid port"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -404,6 +433,75 @@ func TestLoadRejectsInvalidConfig(t *testing.T) {
 				t.Errorf("Load error = %q, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestDestinationsNameOneChatEach(t *testing.T) {
+	cfg := mustLoad(t, `{"destinations": {
+		"ivan": "5493624000001",
+		"alertas": "5493624000001",
+		"familia": "120363000000000002@g.us"
+	}}`)
+	for _, want := range []Destination{
+		{Name: "alertas", Value: "5493624000001"},
+		{Name: "familia", Value: "120363000000000002@g.us", Group: true},
+		{Name: "ivan", Value: "5493624000001"},
+	} {
+		got, ok := cfg.Destination(want.Name)
+		if !ok || got != want {
+			t.Errorf("Destination(%q) = %+v, %v; want %+v", want.Name, got, ok, want)
+		}
+	}
+	if _, ok := cfg.Destination("otro"); ok {
+		t.Error("Destination(otro) found a destination that is not in the file")
+	}
+
+	var names, kinds []string
+	for _, d := range cfg.Destinations() {
+		names = append(names, d.Name)
+		kinds = append(kinds, d.Kind())
+	}
+	if strings.Join(names, ",") != "alertas,familia,ivan" || strings.Join(kinds, ",") != "person,group,person" {
+		t.Errorf("Destinations() = %v of kinds %v, want alertas, familia, ivan", names, kinds)
+	}
+}
+
+// A destination may also be a chat of a route: sending to a chat and
+// answering it are separate.
+func TestADestinationMayBeInARoute(t *testing.T) {
+	cfg := mustLoad(t, `{
+		"routes": {"personal": {"people": ["5493624000001"], "groups": ["120363000000000001@g.us"], "rules": {"default_reply": "x"}}},
+		"destinations": {"ivan": "5493624000001", "grupo": "120363000000000001@g.us"}
+	}`)
+	if _, ok := cfg.Destination("ivan"); !ok {
+		t.Error("the person of the route is not a destination")
+	}
+	if _, ok := cfg.PersonRoute("5493624000001"); !ok {
+		t.Error("the destination is no longer in its route")
+	}
+}
+
+func TestWithoutDestinations(t *testing.T) {
+	cfg := mustLoad(t, `{"routes": {}}`)
+	if got := cfg.Destinations(); len(got) != 0 {
+		t.Errorf("Destinations() = %v, want none", got)
+	}
+}
+
+// The connector is off unless the file has its section.
+func TestConnectorIsOffWithoutItsSection(t *testing.T) {
+	cfg := mustLoad(t, `{"destinations": {"ivan": "5493624000001"}}`)
+	if listen, on := cfg.Connector(); on || listen != "" {
+		t.Errorf("Connector() = %q, %v; want off", listen, on)
+	}
+}
+
+func TestConnectorListensOnLoopback(t *testing.T) {
+	for _, listen := range []string{"127.0.0.1:8095", "127.0.0.2:1", "[::1]:65535"} {
+		cfg := mustLoad(t, `{"connector": {"listen": "`+listen+`"}}`)
+		if got, on := cfg.Connector(); !on || got != listen {
+			t.Errorf("Connector() = %q, %v; want %q, on", got, on, listen)
+		}
 	}
 }
 

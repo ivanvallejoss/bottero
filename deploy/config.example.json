@@ -15,5 +15,8 @@
       "people": ["549XXXXXXXXXX"],
       "groups": []
     }
+  },
+  "destinations": {
+    "personal": "549XXXXXXXXXX"
   }
 }

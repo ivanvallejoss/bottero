@@ -1,13 +1,15 @@
 // Command bottero is a WhatsApp bot built on whatsmeow. It pairs with a
 // dedicated number, keeps the session on disk, logs every event whatsmeow
 // delivers and answers keywords with fixed replies, with the rules of the
-// route each chat belongs to.
+// route each chat belongs to. With its connector on, it also sends on its own
+// initiative to the destinations of the configuration, when another program
+// on the machine asks for it.
 //
 // Usage:
 //
 //	bottero pair -phone 549XXXXXXXXXX   link the number using a pairing code
 //	bottero run                          connect, log events and answer until stopped
-//	bottero check                        validate the configuration and describe its routes
+//	bottero check                        validate the configuration and describe its routes, destinations and connector
 package main
 
 import (
@@ -94,8 +96,8 @@ func usage() {
 Commands:
   pair   link the dedicated number as a companion device using a pairing code
   run    connect with the stored session, log every event and answer keywords
-  check  validate the configuration and describe its routes, without touching
-         the session or the running service
+  check  validate the configuration and describe its routes, destinations
+         and connector, without touching the session or the running service
 `)
 }
 
@@ -132,7 +134,7 @@ func pairCmd(ctx context.Context, logger *slog.Logger, args []string) error {
 
 func runCmd(ctx context.Context, logger *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	configPath := fs.String("config", defaultConfig, "configuration file (routes and their rules)")
+	configPath := fs.String("config", defaultConfig, "configuration file (routes, destinations and connector)")
 	dataDir := fs.String("data-dir", defaultDataDir, "directory that holds the SQLite databases")
 	_ = fs.Parse(args)
 
@@ -164,7 +166,7 @@ func runCmd(ctx context.Context, logger *slog.Logger, args []string) error {
 // configuration stops the service, and systemd does not restart it.
 func checkCmd(logger *slog.Logger, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	configPath := fs.String("config", defaultConfig, "configuration file (routes and their rules)")
+	configPath := fs.String("config", defaultConfig, "configuration file (routes, destinations and connector)")
 	_ = fs.Parse(args)
 
 	if _, err := loadConfig(logger, *configPath); err != nil {
@@ -174,23 +176,34 @@ func checkCmd(logger *slog.Logger, args []string) error {
 	return nil
 }
 
-// loadConfig loads the configuration and logs one line for it and one per
+// loadConfig loads the configuration and logs one line for it; one per
 // route: how many people, groups and keywords it has, where each of its
-// texts comes from (own, inherited or off), and its reply_delay. No phone
-// numbers or group JIDs.
+// texts comes from (own, inherited or off), and its reply_delay; one per
+// destination, with its name and whether it is a person or a group; and one
+// for the connector, on with its address or off. No phone numbers or group
+// JIDs.
 func loadConfig(logger *slog.Logger, path string) (*config.Config, error) {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, err
 	}
 	routes := cfg.Routes()
-	logger.Info("configuration loaded", "component", "bottero", "routes", len(routes))
+	destinations := cfg.Destinations()
+	logger.Info("configuration loaded", "component", "bottero", "routes", len(routes), "destinations", len(destinations))
 	for _, r := range routes {
 		logger.Info("route loaded", "component", "bottero", "route", r.Name,
 			"people", r.People, "groups", r.Groups, "keywords", r.Keywords, "own_keywords", r.OwnKeywords,
 			"default_reply", string(r.DefaultReply), "image_ack", string(r.ImageAck),
 			"document_ack", string(r.DocumentAck), "delay_notice", string(r.DelayNotice),
 			"reply_delay", string(r.ReplyDelay), "reply_delay_value", r.ReplyDelayValue)
+	}
+	for _, d := range destinations {
+		logger.Info("destination loaded", "component", "bottero", "destination", d.Name, "kind", d.Kind())
+	}
+	if listen, on := cfg.Connector(); on {
+		logger.Info("connector loaded", "component", "bottero", "state", "on", "listen", listen)
+	} else {
+		logger.Info("connector loaded", "component", "bottero", "state", "off")
 	}
 	return cfg, nil
 }

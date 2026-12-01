@@ -53,6 +53,48 @@ func TestCheckDescribesTheRoutes(t *testing.T) {
 	}
 }
 
+// check logs one line per destination, with its name and kind, and the
+// connector with its address; no numbers or group JIDs here either.
+func TestCheckDescribesTheDestinationsAndTheConnector(t *testing.T) {
+	path := writeConfig(t, `{
+		"destinations": {"ivan": "5493624000001", "familia": "120363000000000001@g.us"},
+		"connector": {"listen": "127.0.0.1:8095"}
+	}`)
+	var out bytes.Buffer
+	if err := checkCmd(slog.New(slog.NewTextHandler(&out, nil)), []string{"-config", path}); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	log := out.String()
+	for _, want := range []string{
+		`msg="configuration loaded" component=bottero routes=0 destinations=2`,
+		`msg="destination loaded" component=bottero destination=familia kind=group`,
+		`msg="destination loaded" component=bottero destination=ivan kind=person`,
+		`msg="connector loaded" component=bottero state=on listen=127.0.0.1:8095`,
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("no line with %q in:\n%s", want, log)
+		}
+	}
+	for _, private := range []string{"5493624000001", "120363000000000001"} {
+		if strings.Contains(log, private) {
+			t.Errorf("the log shows %s:\n%s", private, log)
+		}
+	}
+}
+
+// Without its section, check says the connector is off: after turning it
+// off, the journal shows it.
+func TestCheckSaysTheConnectorIsOff(t *testing.T) {
+	path := writeConfig(t, `{"destinations": {"ivan": "5493624000001"}}`)
+	var out bytes.Buffer
+	if err := checkCmd(slog.New(slog.NewTextHandler(&out, nil)), []string{"-config", path}); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if want := `msg="connector loaded" component=bottero state=off`; !strings.Contains(out.String(), want) {
+		t.Errorf("no line with %q in:\n%s", want, out.String())
+	}
+}
+
 // An invalid configuration makes check fail the same way run does, so main
 // exits with exitConfig.
 func TestCheckRejectsAnInvalidConfiguration(t *testing.T) {

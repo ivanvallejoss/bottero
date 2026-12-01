@@ -1,6 +1,9 @@
 // Package config loads the bot's configuration: the routes, which say which
 // chats the bot answers and with which rules, and the defaults every route
-// inherits. The file is read once at startup; changes apply on restart.
+// inherits; the destinations, the chats the bot may send to on its own
+// initiative; and the connector, through which another program on the
+// machine asks for those sends. The file is read once at startup; changes
+// apply on restart.
 //
 // A route has a name, the chats it covers (people, for private chats with
 // them, and groups) and its rules: keywords and their fixed replies, the
@@ -17,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"slices"
@@ -54,6 +59,29 @@ type Config struct {
 	groups map[string]string
 	// routes describes each route for the startup log, sorted by name.
 	routes []RouteInfo
+	// destinations maps each destination name to its chat.
+	destinations map[string]Destination
+	// destinationNames is the names of the destinations, sorted.
+	destinationNames []string
+	// listen is the connector's address; "" when the connector is off.
+	listen string
+}
+
+// Destination is a chat the bot may send to on its own initiative.
+type Destination struct {
+	Name string
+	// Value is the person's phone number (digits only) or, when Group is
+	// set, the group JID.
+	Value string
+	Group bool
+}
+
+// Kind is "group" or "person", for the startup log.
+func (d Destination) Kind() string {
+	if d.Group {
+		return "group"
+	}
+	return "person"
 }
 
 // Rules is what the bot answers with in one route.
@@ -158,6 +186,27 @@ func (c *Config) Routes() []RouteInfo {
 	return slices.Clone(c.routes)
 }
 
+// Destination returns the destination named name.
+func (c *Config) Destination(name string) (Destination, bool) {
+	d, ok := c.destinations[name]
+	return d, ok
+}
+
+// Destinations returns every destination, sorted by name.
+func (c *Config) Destinations() []Destination {
+	out := make([]Destination, len(c.destinationNames))
+	for i, name := range c.destinationNames {
+		out[i] = c.destinations[name]
+	}
+	return out
+}
+
+// Connector returns the address the connector listens on, and false when
+// the configuration leaves it out: the connector is off.
+func (c *Config) Connector() (listen string, on bool) {
+	return c.listen, c.listen != ""
+}
+
 // NormalizeKeyword is the form used to compare a message with a keyword:
 // surrounding spaces removed, lower case.
 func NormalizeKeyword(s string) string {
@@ -193,8 +242,14 @@ func (r *Rules) ReplyDelay() time.Duration { return r.replyDelay }
 // file, fileRoute and fileRules mirror the JSON layout. A text field that is
 // nil was left out of the file.
 type file struct {
-	Defaults *fileRules           `json:"defaults"`
-	Routes   map[string]fileRoute `json:"routes"`
+	Defaults     *fileRules           `json:"defaults"`
+	Routes       map[string]fileRoute `json:"routes"`
+	Destinations map[string]string    `json:"destinations"`
+	Connector    *fileConnector       `json:"connector"`
+}
+
+type fileConnector struct {
+	Listen string `json:"listen"`
 }
 
 type fileRoute struct {
@@ -260,7 +315,7 @@ func build(raw file) (*Config, error) {
 			}
 		}
 		for _, group := range route.Groups {
-			if !strings.HasSuffix(group, "@g.us") || len(group) == len("@g.us") {
+			if !isGroup(group) {
 				return nil, fmt.Errorf("%s.groups: %q is not a group JID (expected ...@g.us)", loc, group)
 			}
 			if err := claim(cfg.groups, group, name, loc+".groups"); err != nil {
@@ -282,7 +337,66 @@ func build(raw file) (*Config, error) {
 		cfg.rules[name] = rules
 		cfg.routes = append(cfg.routes, info)
 	}
+
+	if err := cfg.buildDestinations(raw.Destinations); err != nil {
+		return nil, err
+	}
+	if raw.Connector != nil {
+		if err := checkListen(raw.Connector.Listen); err != nil {
+			return nil, err
+		}
+		cfg.listen = raw.Connector.Listen
+	}
 	return cfg, nil
+}
+
+// buildDestinations validates the destinations. Each name stands for one
+// chat; two names may stand for the same one, so the chat can change for one
+// of them without touching the program that asks for the sends.
+func (c *Config) buildDestinations(raw map[string]string) error {
+	c.destinations = make(map[string]Destination, len(raw))
+	names := make([]string, 0, len(raw))
+	for name := range raw {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if !routeNameRE.MatchString(name) {
+			return fmt.Errorf("destinations: %q is not a valid destination name (lowercase letters, digits, - and _)", name)
+		}
+		value := raw[name]
+		d := Destination{Name: name, Value: value}
+		switch {
+		case isPhone(value):
+		case isGroup(value):
+			d.Group = true
+		default:
+			return fmt.Errorf("destinations.%s: %q is neither a phone number (digits only, international format, e.g. 549...) nor a group JID (...@g.us)", name, value)
+		}
+		c.destinations[name] = d
+	}
+	c.destinationNames = names
+	return nil
+}
+
+// checkListen validates the connector's address: an IP and a port, and the
+// IP a loopback one, so the connector is reachable only from this machine.
+func checkListen(listen string) error {
+	if listen == "" {
+		return errors.New(`connector.listen: missing (write it like "127.0.0.1:8095", or leave the connector out to turn it off)`)
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf(`connector.listen: %q is not an address with a port (write it like "127.0.0.1:8095")`, listen)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.IsLoopback() {
+		return fmt.Errorf("connector.listen: %q is not a loopback address: the connector listens only on this machine (write the IP, like 127.0.0.1 or ::1)", listen)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("connector.listen: %q has no valid port (1 to 65535)", listen)
+	}
+	return nil
 }
 
 // claim records that chat belongs to route, or fails if the configuration
@@ -427,6 +541,11 @@ func checkPlaceholders(loc string, tmpl *string, allowed []string) error {
 	return nil
 }
 
+// isGroup reports whether s is a group JID: something before "@g.us".
+func isGroup(s string) bool {
+	return strings.HasSuffix(s, "@g.us") && len(s) > len("@g.us")
+}
+
 func isPhone(s string) bool {
 	if len(s) < 8 || len(s) > 15 || s[0] == '0' {
 		return false
@@ -481,8 +600,12 @@ var (
 		"rules":  rulesLayout,
 	}}
 	documentLayout = &layout{kind: kindObject, fields: map[string]*layout{
-		"defaults": rulesLayout,
-		"routes":   {kind: kindDict, value: routeLayout},
+		"defaults":     rulesLayout,
+		"routes":       {kind: kindDict, value: routeLayout},
+		"destinations": {kind: kindDict, value: &layout{kind: kindText}},
+		"connector": {kind: kindObject, fields: map[string]*layout{
+			"listen": {kind: kindText},
+		}},
 	}}
 )
 
