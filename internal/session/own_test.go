@@ -2,7 +2,11 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +14,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 
+	"github.com/ivanvallejoss/bottero/internal/connector"
 	"github.com/ivanvallejoss/bottero/internal/state"
 )
 
@@ -276,4 +281,72 @@ func TestRepliesSayTheirKind(t *testing.T) {
 	h.pass()
 	h.log.wantLine(t, "outcome=queued", "kind=reply", "id=3A01")
 	h.log.wantLine(t, "outcome=replied", "kind=reply", "id=3A01", "reply_id=")
+}
+
+// testConfigWithDestinations is testConfig with two destinations: the
+// allowed person and the enabled group.
+const testConfigWithDestinations = `{
+	"routes": {
+		"main": {
+			"people": ["` + allowedPhone + `"],
+			"groups": ["` + enabledGroup + `"],
+			"rules": {"keywords": {"ping": "pong"}}
+		}
+	},
+	"destinations": {"alertas": "` + allowedPhone + `", "grupo": "` + enabledGroup + `"}
+}`
+
+// The connector's requests name a destination: it is resolved when the
+// request arrives and the send is saved with its chat.
+func TestOwnRequestsResolveTheDestination(t *testing.T) {
+	h := newHarness(t, testConfigWithDestinations)
+	queue := ownRequests(loadConfig(t, testConfigWithDestinations), h.w)
+
+	id, err := queue(context.Background(), "alertas", "Bricka caído")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := h.openJob()
+	if j.MessageID != id || j.Chat != pnJID(allowedPhone).String() || j.Kind != state.Own {
+		t.Errorf("saved %+v, want an own send to %s with id %q", j, pnJID(allowedPhone), id)
+	}
+	if err := h.st.Finish(context.Background(), j.Seq, "test", h.clock()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := queue(context.Background(), "grupo", "Bricka caído"); err != nil {
+		t.Fatal(err)
+	}
+	if j := h.openJob(); j.Chat != enabledGroup {
+		t.Errorf("saved to %s, want the group %s", j.Chat, enabledGroup)
+	}
+	h.pass()
+	h.log.wantLine(t, "outcome=sent", "kind=own", "destination=grupo")
+
+	if _, err := queue(context.Background(), "otro", "x"); !errors.Is(err, connector.ErrUnknownDestination) {
+		t.Errorf("unknown destination: err = %v, want ErrUnknownDestination", err)
+	}
+	h.wantNothingOpen()
+}
+
+// From the request to the send: the id the connector answers with is the
+// id the message goes out with, and all the lines carry it.
+func TestFromTheConnectorToTheSend(t *testing.T) {
+	h := newHarness(t, testConfigWithDestinations)
+	conn := connector.New("127.0.0.1:0", ownRequests(loadConfig(t, testConfigWithDestinations), h.w),
+		slog.New(slog.NewTextHandler(h.log, nil)))
+	rec := httptest.NewRecorder()
+	conn.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/send/alertas", strings.NewReader("Bricka caído\n")))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("code = %d, want 202", rec.Code)
+	}
+	id := strings.TrimSpace(rec.Body.String())
+	h.pass()
+
+	sends := h.sender.all()
+	if len(sends) != 1 || string(sends[0].id) != id || sends[0].msg.GetConversation() != "Bricka caído" || sends[0].to != pnJID(allowedPhone) {
+		t.Fatalf("sends = %v, want Bricka caído to %s with id %q", sends, pnJID(allowedPhone), id)
+	}
+	h.log.wantLine(t, "component=connector", "outcome=queued", "id="+id, "destination=alertas")
+	h.log.wantLine(t, "component=responder", "outcome=sent", "kind=own", "id="+id, "destination=alertas")
 }

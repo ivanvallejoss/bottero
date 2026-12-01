@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -12,6 +13,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 
 	"github.com/ivanvallejoss/bottero/internal/config"
+	"github.com/ivanvallejoss/bottero/internal/connector"
 	"github.com/ivanvallejoss/bottero/internal/eventlog"
 	"github.com/ivanvallejoss/bottero/internal/responder"
 	"github.com/ivanvallejoss/bottero/internal/state"
@@ -26,16 +28,24 @@ var ErrNotPaired = errors.New("no session found: run 'bottero pair' first")
 // process does not fix any of these.
 var ErrSessionEnded = errors.New("session ended and will not reconnect")
 
+// connectorShutdownTimeout bounds how long the connector waits, at
+// shutdown, for the requests in progress. Each one is a save.
+const connectorShutdownTimeout = 10 * time.Second
+
 // Run connects with the stored session, logs every event and answers
-// messages until ctx is cancelled or the session ends for good.
+// messages until ctx is cancelled or the session ends for good. With the
+// connector on, it also takes requests for own sends.
 //
 // The inbox receives each message inside whatsmeow's event handlers and saves
-// the ones the bot attends; the worker answers them in its own goroutine.
-// When Run stops, it does so in this order: the worker takes no new message
-// and finishes the send in progress; the client disconnects; the inbox
-// waits for a handler in progress and refuses later deliveries, which the
-// server sends again on the next connection. The caller closes the databases
-// afterwards.
+// the ones the bot attends; the connector saves the own sends it is asked
+// for; the worker sends both in its own goroutine. The connector starts
+// before the connection, so a request is saved even while WhatsApp is not
+// connected; if it cannot listen, Run returns an error and the bot does not
+// start. When Run stops, it does so in this order: the connector takes no new
+// request and answers those in progress; the worker takes no new message and
+// finishes the send in progress; the client disconnects; the inbox waits for
+// a handler in progress and refuses later deliveries, which the server sends
+// again on the next connection. The caller closes the databases afterwards.
 func Run(ctx context.Context, container *sqlstore.Container, waLogger waLog.Logger, logger *slog.Logger, cfg *config.Config, st *state.Store) error {
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
@@ -94,7 +104,25 @@ func Run(ctx context.Context, container *sqlstore.Container, waLogger waLog.Logg
 		defer close(workDone)
 		work.run(workCtx)
 	}()
+
+	var conn *connector.Server
+	if listen, on := cfg.Connector(); on {
+		conn = connector.New(listen, ownRequests(cfg, work), logger)
+		if err := conn.Start(); err != nil {
+			stopWork()
+			<-workDone
+			return err
+		}
+	}
+
 	shutdown := func() {
+		if conn != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), connectorShutdownTimeout)
+			if err := conn.Shutdown(stopCtx); err != nil {
+				logger.Warn("shutting down", "component", "connector", "err", err)
+			}
+			cancel()
+		}
 		stopWork()
 		<-workDone
 		client.Disconnect()

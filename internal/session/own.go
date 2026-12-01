@@ -10,6 +10,8 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ivanvallejoss/bottero/internal/config"
+	"github.com/ivanvallejoss/bottero/internal/connector"
 	"github.com/ivanvallejoss/bottero/internal/state"
 )
 
@@ -48,6 +50,35 @@ func (w *worker) queueOwn(ctx context.Context, destination string, chat types.JI
 	}
 	w.Wake()
 	return id, nil
+}
+
+// ownRequests is what the connector calls for each request: it resolves the
+// destination's name with the configuration, when the request arrives, and
+// queues the send with the chat already resolved. A name the configuration
+// does not have is connector.ErrUnknownDestination.
+func ownRequests(cfg *config.Config, w *worker) connector.Queue {
+	return func(ctx context.Context, destination, text string) (string, error) {
+		d, ok := cfg.Destination(destination)
+		if !ok {
+			return "", connector.ErrUnknownDestination
+		}
+		chat, err := destinationChat(d)
+		if err != nil {
+			return "", err
+		}
+		id, err := w.queueOwn(ctx, d.Name, chat, text)
+		return string(id), err
+	}
+}
+
+// destinationChat is the chat of a destination: the private chat with the
+// person's number, or the group. whatsmeow sends to a number through its LID
+// on its own, asking the server for it if it does not have it.
+func destinationChat(d config.Destination) (types.JID, error) {
+	if d.Group {
+		return types.ParseJID(d.Value)
+	}
+	return types.NewJID(d.Value, types.DefaultUserServer), nil
 }
 
 // attendOwn takes an own send through to its outcome, or to its next
