@@ -1,10 +1,10 @@
 # bottero
 
-Bot de WhatsApp que armé en Go sobre [whatsmeow](https://github.com/tulir/whatsmeow). Es un solo binario: la sesión de WhatsApp y la lógica de respuesta viven en el mismo proceso. Corre como servicio de systemd en mi homelab, `hp-g4-vallejos`, una HP con Ubuntu Server y disco rígido conectada por Wi-Fi. No expone puertos: solo abre conexiones salientes hacia WhatsApp.
+Bot de WhatsApp que armé en Go sobre [whatsmeow](https://github.com/tulir/whatsmeow). Es un solo binario: la sesión de WhatsApp y la lógica de respuesta viven en el mismo proceso. Corre como servicio de systemd en mi homelab, `hp-g4-vallejos`, una HP con Ubuntu Server y disco rígido conectada por Wi-Fi. No expone puertos fuera de la máquina: abre conexiones salientes hacia WhatsApp y, con el conector encendido, escucha en una dirección de loopback (ver "Envíos propios").
 
 ## Qué hace
 
-Responde con mensajes fijos que salen de la configuración. Nunca inicia una conversación.
+Responde con mensajes fijos que salen de la configuración. Nunca inicia una conversación con terceros: por iniciativa propia envía solo a los destinos que declara la configuración, que son chats míos, y solo cuando otro programa de la máquina se lo pide por el conector (ver "Envíos propios").
 
 La configuración se organiza en **rutas**. Cada ruta tiene un nombre, los chats que atiende (personas, para los privados con ellas, y grupos) y sus reglas: palabras clave, respuesta por defecto, confirmaciones de archivos, aviso de demora y espera antes de responder. Así un mismo número atiende chats distintos con comportamientos distintos. Un chat que no está en ninguna ruta no recibe respuesta. Cada chat está en una sola ruta.
 
@@ -77,6 +77,40 @@ En el commit fijado de whatsmeow, la lectura, "escribiendo" y en línea son un s
 - La reacción, cuando estaba entre las señales, tardaba lo mismo que enviar la respuesta: 211 a 217 ms de mediana (máximo 487 ms), contra 210 ms de mediana del envío (máximo 728 ms).
 - En el registro, cada línea de señal ocupa unos 190 bytes de texto: con la reacción eran 950 bytes por mensaje respondido, y ahora es una línea menos. Las líneas de eventos ocupan más, unos 1,6 KB por mensaje recibido, y en un grupo crecen con cada mensaje, etiquete o no al bot. El journal de la HP ocupa 40 MB en total, con el límite por defecto (10 % del sistema de archivos, hasta 4 GB).
 
+### Envíos propios
+
+Un envío propio es un mensaje que el bot manda sin que nadie le haya escrito. El primer uso son las alertas de Argos, el panel de monitoreo que corre en la misma HP: Gatus avisa de una alerta con un pedido HTTP, y bottero la manda por WhatsApp.
+
+**Destinos.** El bot envía solo a los chats de la sección `destinations` de la configuración. Cada destino es un nombre que apunta a un solo chat: un número o un grupo. Quien pide el envío nombra el destino y no conoce números ni JID; para mover las alertas de mi número a un grupo, cambio una línea en bottero y no toco Argos. Dos nombres pueden apuntar al mismo chat, y un destino puede estar también en una ruta: enviarle a un chat y responderle son cosas separadas. Un nombre apunta a un chat y no a varios: el bot no reparte un mensaje a muchos destinatarios.
+
+**Conector.** Es la puerta por la que otro programa pide un envío. Está apagado salvo que la configuración tenga la sección `connector`, y solo escucha en una dirección de loopback: solo llegan los programas de la misma máquina. No pide token. Un pedido es un `POST` a `/send/<destino>` con el texto como cuerpo, en texto plano:
+
+```sh
+curl -i --data-binary 'Bricka caído' http://127.0.0.1:8095/send/alertas
+```
+
+El conector responde cuando el pedido quedó en disco, sin esperar a que salga:
+
+| Código | Qué significa |
+|---|---|
+| `202` | El pedido quedó guardado y se va a intentar. El cuerpo trae el id del envío: es el id con el que sale el mensaje y el que aparece en el registro, también en los acuses de recibo. Si salió o no, lo dice el registro. |
+| `400` | Pedido inválido: el destino no está en la configuración, o el texto está vacío, no es UTF-8 o pasa de 4 KiB. No se guarda nada. |
+| `404`, `405` | Otra ruta, u otro método que no sea `POST`. No se guarda nada. |
+| `503` | Falló `state.db`. No se guarda nada, así que volver a pedirlo no duplica el envío. |
+
+Si el proceso está caído, la conexión se rechaza. El texto se manda sin los espacios y saltos de línea de los extremos.
+
+El conector arranca antes de conectar con WhatsApp, así que un pedido se guarda aunque no haya conexión, y sale cuando vuelve. Si el puerto está ocupado, el bot no arranca (sale con error y systemd lo reintenta a los 10 segundos): un conector configurado está escuchando o el bot está caído, nunca falla en silencio. En el apagado, el conector es lo primero que se detiene: no toma pedidos nuevos y termina de guardar los que estaban en curso.
+
+**Cómo sale.** Un envío propio va por el mismo camino que una respuesta: se guarda con el id con el que va a salir, el primer intento arma el mensaje y lo anota antes de enviarlo, y se reintenta igual (ver "Mensajes pendientes"). No tiene mensaje recibido, así que no lleva señales, ni `reply_delay`, ni ruta. Sale como texto plano, también en grupos.
+
+- **Repetidos:** cada pedido es un envío, aunque el texto sea el mismo. Gatus avisa cuando cambia el estado de un endpoint, no en cada chequeo, y vuelve a pedir solo si recibió un error, que quiere decir que no se guardó nada. Queda un caso: si el bot guarda el pedido y muere antes de contestar, Gatus pide de nuevo y la alerta sale dos veces.
+- **Vencimiento:** un envío que no salió a las 24 horas del pedido se cierra sin enviar (`expired`).
+- **Hora del pedido:** si el primer intento sale 15 minutos o más después del pedido, el texto empieza con `Pedido el dd/mm a las hh:mm`, en la zona horaria de la HP, y una línea en blanco. WhatsApp muestra solo la hora del envío, y en el chat no hay ningún mensaje anterior que diga cuándo se pidió: después de un corte, una caída de las 14:03 que sale a las 18:00 se leería como de las 18:00. Se decide una sola vez, al armar el mensaje; los reintentos mandan lo mismo.
+- **Orden:** el worker es uno solo para respuestas y envíos propios, y los toma en orden de llegada. El orden por chat se respeta por separado para cada tipo: dos envíos propios al mismo destino salen en orden (una caída antes que su recuperación, aunque la caída espere un reintento), pero una respuesta que espera un reintento no frena a un envío propio al mismo grupo, ni al revés. Un envío propio puede esperar hasta 1 minuto detrás de una respuesta con `reply_delay`.
+
+**Pendiente para producción:** un tope de envíos propios por período, que frene un bucle de quien pide sin importar el texto, y un token si el conector alguna vez escucha fuera de loopback.
+
 ## Puesta en marcha
 
 ### Compilar (en la notebook)
@@ -124,7 +158,7 @@ Para cambiarla, primero se valida y después se reinicia. Con un error, el bot t
 
 ```sh
 sudoedit /etc/bottero/config.json
-sudo -u bottero /usr/local/bin/bottero check      # muestra las rutas o el error
+sudo -u bottero /usr/local/bin/bottero check      # muestra las rutas, los destinos y el conector, o el error
 sudo systemctl restart bottero
 ```
 
@@ -147,6 +181,13 @@ sudo systemctl restart bottero
       "groups": ["120363...@g.us"],
       "rules": { "keywords": { "ayuda": "..." } }
     }
+  },
+  "destinations": {
+    "personal": "549XXXXXXXXXX",
+    "alertas": "549XXXXXXXXXX"
+  },
+  "connector": {
+    "listen": "127.0.0.1:8095"
   }
 }
 ```
@@ -160,6 +201,8 @@ sudo systemctl restart bottero
 - `default_reply`: respuesta a un texto que no es una palabra clave, en privado y cuando etiquetan al bot en un grupo. Vacío significa silencio.
 - `image_ack`, `document_ack`: confirmación de una imagen o de un documento (cualquier archivo enviado como documento). Marcadores que el bot completa con los metadatos del mensaje: `{mimetype}` y `{size}` en las dos; `{width}` y `{height}` en `image_ack`; `{name}` y `{pages}` en `document_ack`. Un dato que el mensaje no trae aparece como `?`. Vacía significa que ese tipo no se confirma.
 - `delay_notice`: texto que va antes de una respuesta tardía (15 minutos o más desde que la persona mandó el mensaje), separado por una línea en blanco, en el mismo mensaje. Es fijo: la hora de WhatsApp ya muestra cuánto se demoró. Vacío significa que las respuestas tardías van sin aviso.
+- `destinations`: nombre del destino → su chat, para los envíos propios (ver "Envíos propios"). El nombre lleva el mismo formato que el de una ruta. El chat es un número en el formato de `people` o un JID de grupo en el de `groups`. Para un número no hace falta el LID: whatsmeow lo busca solo, y si el número no está en WhatsApp el envío se cierra como `failed`. Sin la sección, no hay destinos.
+- `connector`: el conector, por donde otro programa de la máquina pide un envío propio. `listen` es la dirección donde escucha: una IP de loopback con su puerto (`127.0.0.1:8095` o `[::1]:8095`). Sin la sección, el conector está apagado y el bot no escucha en ningún puerto. Para apagarlo se saca la sección y se reinicia; los destinos pueden quedar.
 - `reply_delay`: cuánto espera el bot, mostrando "escribiendo", antes de enviar cada respuesta. Se escribe como una duración de Go: `"8s"`, `"500ms"`, `"1m"`. Vacío o `"0s"` significa sin espera. Sirve para probar las señales, porque las respuestas fijas salen al instante. El bot responde de a un mensaje, así que la espera frena a todos los chats, no solo a los de la ruta: por eso el máximo es 1 minuto. Solo espera el intento que arma la respuesta; un reintento sale sin esperar.
 
 En una ruta no va el número de nada que responda solo, como otro bot. Con la respuesta por defecto, el bot contesta cada texto que recibe en privado, y dos contestadores automáticos se responderían sin parar: justo el envío en ráfaga que pone en riesgo el número.
@@ -173,14 +216,20 @@ La configuración se rechaza al arrancar, y `check` lo dice, si:
 - un chat aparece más de una vez, en la misma ruta o en dos;
 - una plantilla usa un marcador que no corresponde a su tipo;
 - un `reply_delay` no es una duración, es negativo o pasa de 1 minuto;
-- una ruta no tiene nada con qué responder: ni palabras clave, ni respuesta por defecto, ni confirmaciones, contando lo que hereda. El aviso de demora y `reply_delay` no cuentan.
+- una ruta no tiene nada con qué responder: ni palabras clave, ni respuesta por defecto, ni confirmaciones, contando lo que hereda. El aviso de demora y `reply_delay` no cuentan;
+- un destino tiene un nombre que no cumple el formato, o un chat que no es ni un número ni un JID de grupo;
+- el conector no tiene `listen`, o su dirección no es una IP de loopback con un puerto entre 1 y 65535: `localhost`, `0.0.0.0` o la IP de la tailnet se rechazan.
 
 El error dice dónde está, por ejemplo `routes.familia.rules.image_ack: unknown placeholder {mime}`. Una ruta sin chats, o una configuración sin rutas, son válidas: el bot no le responde a nadie de esa ruta, o a nadie.
 
 Al arrancar, y con `check`, el bot escribe una línea por ruta, sin números ni JID: cuántas personas, grupos y palabras clave tiene (`own_keywords` son las que pone la propia ruta) y, para cada texto, si es propio (`own`), heredado (`inherited`) o está apagado (`off`). `reply_delay` dice lo mismo de la espera, y `reply_delay_value` cuánto es.
 
+Después escribe una línea por destino, con su nombre y si es una persona (`person`) o un grupo (`group`), y una del conector: encendido con su dirección, o apagado.
+
 ```
 msg="route loaded" component=bottero route=personal people=1 groups=1 keywords=3 own_keywords=0 default_reply=inherited image_ack=inherited document_ack=inherited delay_notice=off reply_delay=off reply_delay_value=0s
+msg="destination loaded" component=bottero destination=alertas kind=person
+msg="connector loaded" component=bottero state=on listen=127.0.0.1:8095
 ```
 
 ### Emparejar
@@ -214,6 +263,17 @@ sudo systemctl restart bottero
 `install` reemplaza el archivo aunque el servicio esté corriendo. Borrar `~/bottero` después evita volver a instalar una copia vieja. Si cambia `deploy/bottero.service`, se copia igual a `/etc/systemd/system/` y se corre `sudo systemctl daemon-reload` antes de reiniciar.
 
 Si la versión nueva cambia el formato de la configuración (como la que introdujo las rutas), antes de instalarla se pasa la configuración al formato nuevo y se valida con el binario nuevo, que todavía está en `~/bottero`: `sudo ~/bottero check`. El servicio en marcha no lee la configuración hasta el reinicio, así que se puede editar mientras corre.
+
+Si la versión nueva cambia el esquema de `state.db` (como la que introdujo los envíos propios), la base se actualiza sola al arrancar, y el binario anterior ya no la abre: termina con `state database has schema version N, newer than this binary`. Por eso, antes de instalar una versión así, se guarda una copia con el servicio detenido:
+
+```sh
+sudo systemctl stop bottero
+sudo cp -a /var/lib/bottero/state.db /var/lib/bottero/state.db.antes-v2
+sudo install -m 755 ~/bottero /usr/local/bin/bottero && rm ~/bottero
+sudo systemctl start bottero
+```
+
+Para volver atrás: detener el servicio, reinstalar el binario anterior y reponer la copia (borrando antes `state.db-wal` y `state.db-shm`). Lo que se guardó con la versión nueva se pierde.
 
 ### Verificar qué binario corre
 
@@ -267,11 +327,11 @@ Las dos viven en `/var/lib/bottero`, en modo WAL (cada una con sus archivos `-wa
   - `synchronous=NORMAL`: un commit no espera el fsync del disco; el fsync queda para los checkpoints. Un corte de luz puede deshacer los últimos commits que el sistema todavía no había escrito en el disco. La base no se corrompe, y una caída o un reinicio del proceso no pierden nada.
   - `secure_delete`: lo que se borra se pisa con ceros en el archivo de la base. whatsmeow guarda el texto de cada mensaje que descifra, de cualquier chat, esté o no en una ruta. Cuando el handler termina, lo borra (lo deja en `NULL`) y conserva solo un hash durante 14 días, para reconocer una reentrega. Sin este ajuste, los bytes quedaban en el espacio libre de las páginas. Medido en la HP en dos corridas (`TestSessionBufferWrites`): las medianas con y sin el ajuste difieren en decenas de µs, a veces a favor y a veces en contra, así que el costo no se distingue de la variación entre corridas. Las demoras largas, de 33 a 45 ms en el p99 y de 200 a 270 ms como máximo, son los checkpoints y aparecen con o sin el ajuste.
   - Pendiente: el WAL (`session.db-wal`) sigue guardando copias de esas páginas hasta que otras escrituras las pisan, o hasta que el bot se apaga de forma limpia y SQLite borra el archivo al cerrar la última conexión. Un corte de luz lo deja. Se decide antes de entrar a grupos con otras personas.
-- **`state.db`**: los mensajes que esperan respuesta y las marcas de los ya atendidos (ver "Mensajes pendientes"). La cadena de conexión agrega:
+- **`state.db`**: los mensajes que esperan salir, respuestas y envíos propios, y las marcas de los ya atendidos (ver "Mensajes pendientes" y "Envíos propios"). La cadena de conexión agrega:
   - `synchronous=FULL`: cada commit espera a que el WAL esté en disco. Un mensaje guardado ya está confirmado a WhatsApp, que no lo va a volver a entregar, así que el guardado tiene que sobrevivir a un corte de luz. En la HP, un guardado tarda unos 45 ms (p99 de 67 a 78 ms); mientras el worker escribe sin parar, unos 90 ms (p99 de 179 ms).
   - `secure_delete`: lo que se borra se pisa con ceros en el archivo de la base.
   - `_txlock=immediate`: por la misma razón que en la sesión. Hoy no hace falta, porque la base usa una sola conexión y el handler y el worker se turnan dentro del proceso.
-  - La versión del esquema va en `user_version`. Al pasar de la versión anterior, los ids de la tabla `answered` se convierten en marcas con resultado `answered`.
+  - La versión del esquema va en `user_version`. Al pasar de la versión anterior a la 1, los ids de la tabla `answered` se convierten en marcas con resultado `answered`. La versión 2 suma el tipo de cada mensaje (`kind`: `reply` u `own`); lo que ya estaba queda como respuesta. Un envío propio se guarda con el id con el que sale, así que no se reconoce como repetido: cada pedido es un envío.
 
 ### Reinicios y reconexión
 
@@ -291,10 +351,11 @@ sudo -u bottero /usr/local/bin/bottero run
 
 ## Registro de eventos
 
-El bot escribe en stdout una línea por evento, en formato `clave=valor`. Como servicio, esa salida va al journal del sistema. El campo `component` separa cuatro fuentes:
+El bot escribe en stdout una línea por evento, en formato `clave=valor`. Como servicio, esa salida va al journal del sistema. El campo `component` separa cinco fuentes:
 
 - `component=event`: cada evento que entrega whatsmeow.
-- `component=responder`: una línea por cada decisión sobre un mensaje que el bot respondería (ver abajo).
+- `component=responder`: una línea por cada decisión sobre un mensaje que el bot respondería o un envío propio (ver abajo).
+- `component=connector`: una línea por cada pedido al conector, y cuándo empieza y deja de escuchar.
 - `component=whatsmeow`: logs internos de la biblioteca, con `module` indicando la parte (Client, Socket, Database...).
 - `component=bottero`: mensajes del propio bot (arranque, configuración cargada con una línea por ruta, apagado, errores). La línea de arranque muestra la versión de whatsmeow compilada.
 
@@ -310,7 +371,7 @@ El registro guarda metadatos de todos los mensajes. El texto (campo `text`) se a
 
 ### Decisiones (`component=responder`)
 
-Solo para mensajes privados de texto, imágenes o documentos de personas que están en una ruta y para mensajes de grupo que etiquetan al bot. Los mensajes de grupo sin etiqueta no generan línea de decisión, y los privados de números sin ruta tampoco. Un mensaje que el bot atiende deja dos líneas: `queued` cuando el handler lo guarda, y la del resultado cuando el worker lo cierra. Todas las líneas de un mensaje atendido llevan `route`, el nombre de su ruta. El campo `outcome` dice qué pasó:
+Solo para mensajes privados de texto, imágenes o documentos de personas que están en una ruta y para mensajes de grupo que etiquetan al bot. Los mensajes de grupo sin etiqueta no generan línea de decisión, y los privados de números sin ruta tampoco. Un mensaje que el bot atiende deja dos líneas: `queued` cuando el handler lo guarda, y la del resultado cuando el worker lo cierra. Todas las líneas de un mensaje atendido llevan `route`, el nombre de su ruta. Todas las líneas de decisión llevan `kind`: `reply` para las respuestas y `own` para los envíos propios (ver "Envíos propios" más abajo). El campo `outcome` dice qué pasó:
 
 | `outcome` | Qué significa |
 |---|---|
@@ -329,11 +390,27 @@ Solo para mensajes privados de texto, imágenes o documentos de personas que est
 | `handler_panic` | El handler entró en pánico; incluye `panic` y `stack`. Igual que `save_error`, el mensaje vuelve en la próxima conexión. |
 | `state_error` | Error de la base `state.db` en el worker. El mensaje queda como estaba y el worker lo vuelve a tomar a los 5 segundos. |
 
+#### Envíos propios
+
+Un envío propio deja una línea del conector cuando llega el pedido y la del resultado cuando el worker lo cierra, con el mismo `id`:
+
+```sh
+journalctl -u bottero -o cat | grep 3EB0...      # el pedido, el envío y sus acuses
+```
+
+| Línea | Qué dice |
+|---|---|
+| `component=connector msg=request outcome=queued` | El pedido quedó guardado. Incluye `id`, `destination`, `bytes` (el tamaño del texto; el texto no se registra) y `took`. |
+| `component=connector msg=request outcome=invalid` | El pedido se rechazó sin guardar nada. `reason` dice por qué: `unknown_destination`, `empty`, `not_utf8`, `too_long`, `method`, `unknown_path` o `unreadable`. |
+| `component=connector msg=request outcome=state_error` | Falló `state.db`; el pedido recibió un `503`. |
+| `component=responder kind=own outcome=sent` | Salió. Incluye `chat`, `destination`, `late_mark` (si llevó la hora del pedido por salir tarde), `attempt`, `waited` (cuánto pasó desde el pedido) y `send_took`. No lleva `reply_id`: el envío tiene un solo id. |
+| `component=responder kind=own outcome=...` | `retry`, `send_deferred`, `failed`, `expired` y `state_error`, como en las respuestas. |
+
 Con `msg=state` aparecen dos líneas más: `outcome=pruned` cuando se borran marcas de más de 14 días (`records` dice cuántas) y `outcome=state_error` cuando falla la base fuera de un mensaje.
 
 ### Señales (`component=responder`, `msg=signal`)
 
-Cada señal enviada o fallida deja una línea, con el `id`, el `chat` y la `route` del mensaje. Un mensaje respondido sin problemas deja cuatro: `read`, `online`, `typing` y, después de la línea de la respuesta, `offline`.
+Cada señal enviada o fallida deja una línea, con el `kind`, el `id`, el `chat` y la `route` del mensaje. Un mensaje respondido sin problemas deja cuatro: `read`, `online`, `typing` y, después de la línea de la respuesta, `offline`.
 
 | Campo | Qué es |
 |---|---|
@@ -343,8 +420,8 @@ Cada señal enviada o fallida deja una línea, con el `id`, el `chat` y la `rout
 | `emoji`, `reaction_id` | Solo en `reaction`: el emoji y el id del mensaje de la reacción. |
 
 ```
-msg=signal component=responder outcome=sent signal=read id=3A... chat=...@lid route=personal took=1.2ms
-msg=signal component=responder outcome=sent signal=typing id=3A... chat=...@lid route=personal took=210µs
+msg=signal component=responder outcome=sent signal=read kind=reply id=3A... chat=...@lid route=personal took=1.2ms
+msg=signal component=responder outcome=sent signal=typing kind=reply id=3A... chat=...@lid route=personal took=210µs
 ```
 
 ### Campos de un mensaje (`type=Message`)
@@ -381,7 +458,7 @@ msg=signal component=responder outcome=sent signal=typing id=3A... chat=...@lid 
 
 - `UndecryptableMessage`: los mismos metadatos de un mensaje, más `is_unavailable` y `decrypt_fail_mode`. whatsmeow le pide al remitente que lo reenvíe, así que el mismo `id` puede aparecer después como `Message`.
 - `Connected`: `self_pn` y `self_lid`, las dos identidades del bot.
-- `Receipt`: chat, remitente, `receipt_type` (`delivered`, `read`, ...), cantidad de mensajes y `msg_time`.
+- `Receipt`: chat, remitente, `receipt_type` (`delivered`, `read`, ...), cantidad de mensajes, `message_ids` (los ids que confirma, separados por coma) y `msg_time`. Con el id de una respuesta o de un envío propio se ve cuándo llegó al teléfono y cuándo se leyó.
 - `OfflineSyncPreview` / `OfflineSyncCompleted`: inicio y fin de la puesta al día, con los totales que anuncia el servidor.
 - `HistorySync`: tipo de sincronización, cantidad de conversaciones, número de tramo y progreso.
 - `JoinedGroup` / `GroupInfo`: JID del grupo (de ahí salen los JID para el `groups` de una ruta), quién hizo el cambio y, al entrar, el modo de direccionamiento del grupo.
